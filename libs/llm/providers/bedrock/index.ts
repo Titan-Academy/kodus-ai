@@ -11,10 +11,7 @@ import { bedrockModelFromCredentials } from '@libs/llm/model-builders';
 import { repairBedrockModelId } from '@libs/llm/bedrock-model-id';
 import { registerProvider } from '../kernel/registry';
 import { reasoningConfigForModel } from '../kernel/model-reasoning';
-import {
-    anthropicEphemeralCacheHint,
-    isAnthropicModel,
-} from '../kernel/anthropic-cache';
+import { isAnthropicModel } from '../kernel/anthropic-cache';
 import { anthropicModule } from '../anthropic';
 import { resolveAnthropicModelTraits } from '../anthropic/traits';
 import { EFFORT_TO_BUDGET } from '../kernel/effort-budget';
@@ -220,15 +217,13 @@ export const bedrockModule: ProviderModule = {
             : '{\n  "reasoningConfig": { "type": "adaptive", "maxReasoningEffort": "high" }\n}';
     },
 
-    // Claude-on-Bedrock honors the SAME `anthropic.cacheControl` marker as native
-    // Anthropic (per the AI SDK Bedrock docs). Non-Anthropic Bedrock models cache
-    // implicitly / not at all, so they get no inline hint. 5-minute ephemeral only
-    // (the 1h TTL is gated to specific Claude 4.5 deployments — not assumed here).
+    // The Converse adapter reads only `amazonBedrock.cachePoint` and silently
+    // ignores the native `anthropic.cacheControl` marker.
     systemCacheControl(
         cfg: ProviderBuildConfig,
     ): Record<string, unknown> | undefined {
         return isAnthropicModel(cfg.model)
-            ? anthropicEphemeralCacheHint()
+            ? { amazonBedrock: { cachePoint: { type: 'default' } } }
             : undefined;
     },
 

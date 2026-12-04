@@ -601,21 +601,27 @@ describe('E. provider/model policy (real registry)', () => {
         };
     };
 
+    const BEDROCK_CACHE_POINT = {
+        amazonBedrock: { cachePoint: { type: 'default' } },
+    };
+
     it.each([
-        ['anthropic', 'claude-sonnet-4'],
-        ['anthropic_compatible', 'kimi-k2-code'],
-        ['amazon_bedrock', 'us.anthropic.claude-opus-4-1-v1:0'],
-        ['google_vertex', 'claude-3-5-sonnet@20240620'],
+        ['anthropic', 'claude-sonnet-4', EPHEMERAL],
+        ['anthropic_compatible', 'kimi-k2-code', EPHEMERAL],
+        [
+            'amazon_bedrock',
+            'us.anthropic.claude-opus-4-1-v1:0',
+            BEDROCK_CACHE_POINT,
+        ],
+        ['google_vertex', 'claude-3-5-sonnet@20240620', EPHEMERAL],
     ])(
         'marker-honoring branch %s / %s → HIT (all three stamped)',
-        (provider, model) => {
+        (provider, model, hint) => {
             const { out } = call(provider, model);
-            expect((out.systemArg as any).providerOptions).toEqual(EPHEMERAL);
-            expect((out.callMessages[0] as any).providerOptions).toEqual(
-                EPHEMERAL,
-            );
+            expect((out.systemArg as any).providerOptions).toEqual(hint);
+            expect((out.callMessages[0] as any).providerOptions).toEqual(hint);
             expect((out.callTools as any).listDir.providerOptions).toEqual(
-                EPHEMERAL,
+                hint,
             );
         },
     );
