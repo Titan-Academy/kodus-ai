@@ -50,6 +50,13 @@ function bedrockTemperaturePolicy(model: string): TemperaturePolicy {
         : { kind: 'adjustable' };
 }
 
+// OpenAI-on-Bedrock caches without markers, but only whole prompts it has seen
+// before; a cachePoint is what lets calls that differ after the system prompt
+// share it. Nova/Llama/etc. reject the field.
+function acceptsCachePoint(model: string): boolean {
+    return isAnthropicModel(model) || /(^|\.)openai\./.test(model);
+}
+
 export const bedrockModule: ProviderModule = {
     id: 'amazon_bedrock',
     label: 'Amazon Bedrock',
@@ -91,9 +98,7 @@ export const bedrockModule: ProviderModule = {
             toolCalling: 'native',
             usageGranularity: 'output_only',
             streaming: true,
-            // Only the Anthropic-family deployments accept inline cache markers;
-            // Nova/Llama/etc. on Bedrock don't (matches systemCacheControl below).
-            promptCaching: isAnthropicModel(model),
+            promptCaching: acceptsCachePoint(model),
         };
     },
 
@@ -222,7 +227,7 @@ export const bedrockModule: ProviderModule = {
     systemCacheControl(
         cfg: ProviderBuildConfig,
     ): Record<string, unknown> | undefined {
-        return isAnthropicModel(cfg.model)
+        return acceptsCachePoint(cfg.model)
             ? { amazonBedrock: { cachePoint: { type: 'default' } } }
             : undefined;
     },
