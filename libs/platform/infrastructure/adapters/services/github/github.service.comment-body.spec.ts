@@ -93,7 +93,10 @@ describe('GithubService.formatBodyForGitHub', () => {
 
     it('shows no code outside the fix block', () => {
         const body = inline(lineComment());
-        const outside = body.replace(/\*\*Prompt for LLM\*\*\n\n````[\s\S]*?\n````/g, '');
+        const outside = body.replace(
+            /\*\*Prompt for LLM\*\*\n\n````[\s\S]*?\n````/g,
+            '',
+        );
 
         expect(outside).not.toContain('```');
     });
@@ -144,7 +147,9 @@ describe('GithubService.formatReviewCommentBody (PR-level)', () => {
         });
 
         expect(body).toContain('**PR description has no ticket reference**\n\nAdd the ticket ID.');
-        expect(body.startsWith('**Kody Rules** · High severity\n\n')).toBe(true);
+        expect(body.startsWith('**Kody Rules** · High severity\n\n')).toBe(
+            true,
+        );
         expect(body).toContain('**Prompt for LLM**');
         expect(body).toContain(
             'PR description has no ticket reference\n\nThe rule requires a ticket ID like ABC-123 in the description.',

@@ -56,7 +56,9 @@ describe('formatFixBlock', () => {
         const block = formatFixBlock({ ...base, copyPrompt: true });
 
         expect(block).toContain('**Prompt for LLM**\n\n````text\n');
-        expect(block).toContain('Suggested code:\n\nconst name = user?.name;\n````\n\n');
+        expect(block).toContain(
+            'Suggested code:\n\nconst name = user?.name;\n````\n\n',
+        );
         expect(block).not.toMatch(/<details>|<summary>/);
         expect(block).not.toMatch(/````text\n\n/);
     });
