@@ -209,9 +209,6 @@ export class CodeManagementTools {
 
         return {
             name: 'KODUS_LIST_REPOSITORIES',
-            annotations: {
-                readOnlyHint: true,
-            },
             description:
                 'List all repositories accessible to the team. Use this to discover available repositories, check repository metadata (private/public, archived status, languages), or when you need to see what repositories exist before performing other operations.',
             inputSchema,
@@ -1071,9 +1068,22 @@ export class CodeManagementTools {
                         (f) => f.filename === params.filePath,
                     );
 
+                    // `data` is a string in the output schema: undefined made
+                    // the MCP server reject the answer as a protocol error.
+                    if (!file) {
+                        return {
+                            success: false,
+                            data: `${params.filePath} is not among the files changed by PR #${params.prNumber}`,
+                        };
+                    }
+
+                    // `||`, not `??`: GitLab, and GitHub for a file with no
+                    // changed line, send an empty patch, not a missing one.
                     return {
                         success: true,
-                        data: file?.patch,
+                        data:
+                            file.patch ||
+                            `${params.filePath} changed without a textual diff (binary, renamed only, or too large to show)`,
                     };
                 },
             ),

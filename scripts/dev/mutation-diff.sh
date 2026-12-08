@@ -35,6 +35,10 @@ while IFS= read -r file; do
     [[ "$file" == apps/* || "$file" == libs/* ]] || continue
     # apps/cli runs its own vitest suite; the root jest Stryker drives can't.
     [[ "$file" == apps/cli/* ]] && continue
+    # apps/web specs need apps/web's own dependencies, which this job does not
+    # install, and pick their environment in a docblock (@jest-environment),
+    # which reports no per-test coverage to Stryker: the dry run fails.
+    [[ "$file" == apps/web/* ]] && continue
     [[ "$file" == *.ts ]] || continue
     [[ "$file" =~ \.(spec|test|integration)\.ts$ ]] && continue
     [[ "$file" == *.d.ts ]] && continue
@@ -53,7 +57,7 @@ UNREACHED_PATH="reports/mutation/unreached.json"
 rm -f "$UNREACHED_PATH"
 record_unreached() {
     mkdir -p "${UNREACHED_PATH%/*}"
-    node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)))' "$UNREACHED_PATH" "$@"
+    node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify([...new Set(process.argv.slice(2).filter(Boolean))]))' "$UNREACHED_PATH" "$@"
 }
 
 echo "[mutation:diff] Mutating ${#FILES[@]} changed file(s) vs ${MERGE_BASE}:"
@@ -73,6 +77,10 @@ glob_escape() { printf '%s' "$1" | sed -e 's/[][()*?{}]/[&]/g'; }
 SPECS=()
 add_spec() {
     [ -f "$1" ] || return 0
+    # A related spec under apps/web needs apps/web's own dependencies, which
+    # this job does not install (as for the changed files above): jest's
+    # dependency graph can still reach one from a shared file.
+    [[ "$1" == apps/web/* ]] && return 0
     local escaped="<rootDir>/$(glob_escape "$1")"
     for existing in "${SPECS[@]-}"; do
         [ "$existing" = "$escaped" ] && return 0
@@ -115,6 +123,13 @@ if [ -z "${SPECS[0]-}" ]; then
     record_unreached "${FILES[@]}"
     exit 0
 fi
+
+# This job starts no database. Integration specs that need one skip themselves
+# under this opt-out (Postgres: describe.skip; Mongo: resolveMongoTestGate,
+# which otherwise throws on import in CI and fails the dry run), while the ones
+# that need none still run. Forced, not defaulted: Stryker's concurrent runners
+# would share one test database.
+export SKIP_INTEGRATION=true
 
 # Emit the spec list as a JSON array for jest.stryker.config.ts (node does the
 # quoting so a path with odd characters can't corrupt it).

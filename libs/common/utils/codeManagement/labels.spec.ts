@@ -17,6 +17,17 @@ describe('labels', () => {
         expect(getLabelShield(LabelType.CUSTOM_AGENT)).toBe('**Custom Agent**');
     });
 
+    it('renders a multi-word label by its display name', () => {
+        expect(getLabelShield('performance_and_optimization')).toBe(
+            '**Performance and Optimization**',
+        );
+    });
+
+    it('returns an empty string for an unknown or missing label', () => {
+        expect(getLabelShield('invalid_label')).toBe('');
+        expect(getLabelShield('')).toBe('');
+    });
+
     describe('getSuggestionShield', () => {
         it("shows a custom agent's own name", () => {
             expect(

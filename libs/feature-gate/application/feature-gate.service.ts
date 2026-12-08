@@ -12,8 +12,12 @@ import {
 import {
     cloudFallbackOnPosthogError,
     evaluateCatalogGate,
+    isBetaFeaturesEnabled,
 } from '../domain/decision';
-import { FEATURE_KEYS, type FeatureKey } from '../domain/feature-keys';
+import {
+    isReleaseTrackOnlyFeature,
+    type FeatureKey,
+} from '../domain/feature-keys';
 import type { ReleaseTrack } from '../domain/release-track';
 import type { FeaturesSnapshot } from '../domain/snapshot.types';
 import { loadSnapshot } from '../infrastructure/feature-snapshot.loader';
@@ -60,14 +64,12 @@ export interface IFeatureGateService {
 export class FeatureGateService implements IFeatureGateService {
     private readonly logger = createLogger(FeatureGateService.name);
     private readonly snapshot: FeaturesSnapshot;
-    private readonly betaFeaturesEnabled: boolean;
 
     constructor(
         @Inject(POSTHOG_PROVIDER_TOKEN)
         private readonly posthog: IPostHogProvider,
     ) {
         this.snapshot = loadSnapshot();
-        this.betaFeaturesEnabled = process.env.BETA_FEATURES === 'true';
     }
 
     async isEnabled(
@@ -76,18 +78,24 @@ export class FeatureGateService implements IFeatureGateService {
     ): Promise<boolean> {
         const entry = this.snapshot.features[feature];
         const audience = environment.API_CLOUD_MODE ? 'cloud' : 'self-hosted';
-        const releaseTrackBeta = feature === FEATURE_KEYS.conditionalPrApproval;
+        const releaseTrackOnly = isReleaseTrackOnlyFeature(feature);
         const decision = evaluateCatalogGate({
             entry,
             audience,
             track:
-                entry?.stage === 'beta' && !releaseTrackBeta
+                entry?.stage === 'beta' && !releaseTrackOnly
                     ? 'beta'
                     : ctx.releaseTrack,
-            selfHostedBetaEnabled:
-                releaseTrackBeta || entry?.stage !== 'beta'
-                    ? this.betaFeaturesEnabled
-                    : true,
+            // Self-hosted beta stays behind BETA_FEATURES whatever the
+            // feature: the release track only decides CLOUD beta, since the
+            // `track` input is ignored for a self-hosted audience. Reading
+            // `true` for any other beta turned every self-hosted beta on
+            // without the env (#2425). Read per call, through the same parser
+            // as the web mirror, so the value cannot be frozen at
+            // construction while the resolver sees the live one.
+            selfHostedBetaEnabled: isBetaFeaturesEnabled(
+                process.env.BETA_FEATURES,
+            ),
         });
 
         if (decision === 'deny') return false;
@@ -98,7 +106,7 @@ export class FeatureGateService implements IFeatureGateService {
 
         // Beta is controlled by the release track in the catalog. PostHog
         // remains available for private alpha and legacy rollout flags.
-        if (entry?.stage === 'beta' && releaseTrackBeta) return true;
+        if (entry && releaseTrackOnly) return true;
 
         const evaluationContext: FeatureEvaluationContext | undefined =
             ctx.groups ? { groups: ctx.groups } : undefined;

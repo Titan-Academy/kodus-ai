@@ -2,11 +2,19 @@
  * @license
  * Kodus Tech. All rights reserved.
  */
+import {
+    readyForHumanReview,
+    humanReviewCandidate,
+} from '@libs/code-review/domain/approval/ready-for-human-review';
 
+import type { RequestedReviewMode } from '@libs/code-review/domain/review-mode';
+import type { ReviewCommandAccess } from '@libs/platform/application/services/commenter-access';
+import { ultraReviewRecord } from '@libs/code-review/domain/ultra-review-record';
 import { createLogger } from '@libs/core/log/logger';
 import { Inject, Injectable } from '@nestjs/common';
 
 import { AutomationStatus } from '@libs/automation/domain/automation/enum/automation-status';
+import { reviewErrorsBlockApproval } from '@libs/code-review/domain/approval/review-approval-errors';
 import {
     ForgejoReaction,
     GitHubReaction,
@@ -201,8 +209,12 @@ export class CodeReviewHandlerService {
         parentSignal?: AbortSignal,
         // Free-text steering directive from `@kody review <directive>`.
         reviewDirective?: string,
+        // `@kody review --heavy` / `--balanced`, over the mode in settings.
+        requestedReviewMode?: RequestedReviewMode,
         // `@kody -v <slug>` — run only that custom agent (#2172).
         onlyCustomAgent?: string,
+        // Whether the author of a `--heavy` / `--ultra` command can write.
+        requestedReviewModeAccess?: ReviewCommandAccess,
     ) {
         let initialContext: CodeReviewPipelineContext;
 
@@ -211,6 +223,7 @@ export class CodeReviewHandlerService {
                 correlationId,
                 workflowJobId,
                 parentSignal,
+                pipelineStartedAt: Date.now(),
                 statusInfo: {
                     status: AutomationStatus.IN_PROGRESS,
                     message: 'Pipeline started',
@@ -228,6 +241,8 @@ export class CodeReviewHandlerService {
                 triggerCommentId,
                 userGitId,
                 reviewDirective,
+                requestedReviewMode,
+                requestedReviewModeAccess,
                 ...(onlyCustomAgent ? { onlyCustomAgent } : {}),
                 pipelineMetadata: {
                     lastExecution: {
@@ -260,6 +275,15 @@ export class CodeReviewHandlerService {
             );
 
             const collectedErrors = result.errors || [];
+            // The automation stores this on the execution: the approval cron
+            // reads the status, and this is the part of the pipeline's
+            // decision the status alone cannot carry (#2408).
+            // No errors means no evidence either way: the marker is left off
+            // and the cron keeps its fail-closed reading.
+            const reviewApprovalBlocked =
+                collectedErrors.length > 0
+                    ? reviewErrorsBlockApproval(collectedErrors)
+                    : undefined;
             const hasCriticalError = collectedErrors.some(
                 (e) => (e.severity ?? 'critical') === 'critical',
             );
@@ -348,23 +372,50 @@ export class CodeReviewHandlerService {
             }
 
             const finalStatus = classifiedStatus;
+            const humanReview = readyForHumanReview(classifiedResult);
+            const candidate =
+                classifiedStatus.status === AutomationStatus.SUCCESS &&
+                result.unresolvedHumanReview &&
+                humanReviewCandidate(classifiedResult);
 
             return {
                 lastAnalyzedCommit: result?.lastAnalyzedCommit,
+                // The base commit the review read the PR against, as
+                // ResolveConfigStage filled it in; a rebase reads the earlier
+                // diff against it (#2872).
+                reviewedBaseSha: result?.pullRequest?.base?.sha || undefined,
                 commentId: result?.initialCommentData?.commentId,
                 noteId: result?.initialCommentData?.noteId,
                 threadId: result?.initialCommentData?.threadId,
                 automaticReviewStatus: result?.automaticReviewStatus,
+                humanReview,
+                pendingHumanReview: candidate
+                    ? { ...candidate, ...result.unresolvedHumanReview }
+                    : undefined,
+                unchangedReviewedHead:
+                    classifiedStatus.status === AutomationStatus.SKIPPED &&
+                    result.unchangedReviewedHead === true,
                 approvalDecision: result?.approvalDecision,
                 approvalRisk: result?.approvalRisk,
+                riskAssessment: result?.riskAssessment,
+                reviewRoutingReason: result?.reviewRoutingReason,
+                approvalPolicyEligibility: result?.approvalPolicyEligibility,
+                approvalReviewSummary: result?.approvalReviewSummary,
+                customAgentRiskSkips: result?.customAgentRiskSkips,
                 statusInfo: finalStatus,
+                ...(reviewApprovalBlocked === undefined
+                    ? {}
+                    : { reviewApprovalBlocked }),
                 orphanedBaseCommit: result?.orphanedBaseCommit,
                 businessLogicValidatedAt: result?.businessLogicValidatedAt,
+                licenseNoticePostedAt: result?.licenseNoticePostedAt,
                 reviewWarnings: withFallbackWarnings(
                     result?.reviewWarnings,
                     failovers,
                 ),
                 linkedRepositoriesMetadata: result?.linkedRepositoriesMetadata,
+                heavy: result?.heavy,
+                ultra: ultraReviewRecord(result?.ultra),
             };
         } catch (error) {
             if (initialContext) {

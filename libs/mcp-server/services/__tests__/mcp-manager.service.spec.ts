@@ -1,4 +1,5 @@
 import { JwtService } from '@nestjs/jwt';
+import { TelemetryService } from '@libs/telemetry/application/services/telemetry.service';
 
 import {
     KODUS_ISSUES_INTEGRATION_ID,
@@ -26,6 +27,7 @@ describe('MCPManagerService', () => {
         const service = new MCPManagerService(
             jwtService as unknown as JwtService,
             permissionValidationService as any,
+            { pluginChanged: jest.fn() } as unknown as TelemetryService,
         );
 
         const axiosGet = jest.fn().mockResolvedValue({
@@ -82,6 +84,8 @@ describe('MCPManagerService', () => {
             permissionValidationService.shouldLimitResources,
         ).toHaveBeenCalled();
         expect(jwtService.sign).toHaveBeenCalled();
+        // Signed here, not issued by the MCP Manager: nothing to report there.
+        expect(connections[0].onCredentialRejected).toBeUndefined();
         expect(axiosGet).toHaveBeenCalledWith(
             'mcp/connections',
             expect.objectContaining({
@@ -114,6 +118,7 @@ describe('MCPManagerService', () => {
         const service = new MCPManagerService(
             jwtService as unknown as JwtService,
             permissionValidationService as any,
+            { pluginChanged: jest.fn() } as unknown as TelemetryService,
         );
 
         const axiosGet = jest.fn().mockImplementation((path: string) => {
@@ -179,6 +184,7 @@ describe('MCPManagerService', () => {
         const service = new MCPManagerService(
             jwtService as unknown as JwtService,
             permissionValidationService as any,
+            { pluginChanged: jest.fn() } as unknown as TelemetryService,
         );
 
         const axiosGet = jest.fn().mockImplementation((path: string) => {

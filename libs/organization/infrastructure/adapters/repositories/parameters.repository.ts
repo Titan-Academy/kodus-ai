@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
     FindManyOptions,
@@ -40,7 +40,9 @@ export class ParametersRepository implements IParametersRepository {
                 ...otherFilterAttributes,
                 ...teamCondition,
             },
-            relations: ['team'],
+            relations: {
+                team: true,
+            },
         };
 
         const integrationConfigModel =
@@ -64,7 +66,9 @@ export class ParametersRepository implements IParametersRepository {
                 ...otherFilterAttributes,
                 ...teamCondition,
             },
-            relations: ['team'],
+            relations: {
+                team: true,
+            },
             order: {
                 createdAt: 'DESC',
             },
@@ -143,6 +147,21 @@ export class ParametersRepository implements IParametersRepository {
         }
     }
 
+    /** Writes `next` only while the row still holds `expected`. */
+    async compareAndSetConfigValue(
+        uuid: string,
+        expected: unknown,
+        next: unknown,
+    ): Promise<boolean> {
+        const [, affected] = (await this.parametersRepository.manager.query(
+            `UPDATE "parameters"
+                SET "configValue" = $3::jsonb, "updatedAt" = now()
+              WHERE "uuid" = $1 AND "configValue" = $2::jsonb`,
+            [uuid, JSON.stringify(expected ?? null), JSON.stringify(next)],
+        )) as [unknown, number];
+        return affected > 0;
+    }
+
     async update<K extends ParametersKey>(
         filter: Partial<IParameters<K>>,
         data: Partial<IParameters<K>>,
@@ -209,11 +228,29 @@ export class ParametersRepository implements IParametersRepository {
         return mapSimpleModelToEntity(parametersSelected, ParametersEntity);
     }
 
+    async findActiveByKeyInOrganization<K extends ParametersKey>(
+        configKey: K,
+        organizationId: string,
+    ): Promise<ParametersEntity<K>[]> {
+        const parameters = await this.parametersRepository
+            .createQueryBuilder('parameters')
+            .innerJoinAndSelect('parameters.team', 'team')
+            .where('parameters.configKey = :configKey', { configKey })
+            .andWhere('parameters.active = :active', { active: true })
+            .andWhere('team.organization_id = :organizationId', {
+                organizationId,
+            })
+            .getMany();
+
+        return mapSimpleModelsToEntities(parameters, ParametersEntity);
+    }
+
     async createNewActiveVersion<K extends ParametersKey>(
         configKey: K,
         teamId: string,
         configValue: IParameters<K>['configValue'],
         nextVersion: number,
+        expectedConfigId?: string,
     ): Promise<ParametersEntity<K> | undefined> {
         return this.parametersRepository.manager.transaction(
             async (manager) => {
@@ -234,6 +271,21 @@ export class ParametersRepository implements IParametersRepository {
                     'SELECT pg_advisory_xact_lock(hashtext($1))',
                     [`${teamId}:${configKey}`],
                 );
+
+                if (expectedConfigId !== undefined) {
+                    const current = await manager.findOne(ParametersModel, {
+                        where: {
+                            configKey,
+                            team: { uuid: teamId },
+                            active: true,
+                        },
+                    });
+                    if (current?.uuid !== expectedConfigId) {
+                        throw new ConflictException(
+                            'Code review settings changed. Reload them and try again.',
+                        );
+                    }
+                }
 
                 // Bulk-deactivate every currently-active row for this
                 // (teamId, configKey) — not just the single row the caller
@@ -306,7 +358,9 @@ export class ParametersRepository implements IParametersRepository {
                 configKey,
                 active: true,
             } as FindOneOptions<ParametersModel>['where'],
-            relations: ['team'],
+            relations: {
+                team: true,
+            },
         });
 
         return active

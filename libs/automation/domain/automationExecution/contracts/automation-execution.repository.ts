@@ -2,10 +2,17 @@ import { OrganizationAndTeamData } from '@libs/core/infrastructure/config/types/
 
 import { AutomationExecutionEntity } from '../entities/automation-execution.entity';
 import { IAutomationExecution } from '../interfaces/automation-execution.interface';
+import type { AutomationType } from '../../automation/enum/automation-type';
 
 export const AUTOMATION_EXECUTION_REPOSITORY_TOKEN = Symbol(
     'AutomationExecutionRepository',
 );
+
+export type LatestExecutionOptions = {
+    rethrow?: boolean;
+    ignoreVerifiedNoChange?: boolean;
+    repositoryInstance?: { platform: string; host: string };
+};
 
 export interface IAutomationExecutionRepository {
     create(
@@ -24,6 +31,7 @@ export interface IAutomationExecutionRepository {
         filter?: Partial<IAutomationExecution>,
     ): Promise<AutomationExecutionEntity[]>;
     findPullRequestExecutionsByOrganizationAndTeam(params: {
+        automationType?: AutomationType;
         organizationAndTeamData: OrganizationAndTeamData;
         repositoryIds?: string[];
         repositoryName?: string;
@@ -37,12 +45,14 @@ export interface IAutomationExecutionRepository {
         cursor?: { createdAt: string | Date; uuid: string };
         take?: number;
         order?: 'ASC' | 'DESC';
-        includeTotal?: boolean;
+        countOnly?: boolean;
+        teamAutomationIds?: string[];
     }): Promise<{
         data: AutomationExecutionEntity[];
         total: number;
-        // Distinct PRs matching the DB-level filters (only with includeTotal).
+        // Distinct PRs matching the DB-level filters (only with countOnly).
         distinctPrTotal: number;
+        teamAutomationIds?: string[];
     }>;
     getDistinctReviewedPullRequestKeys(params: {
         organizationAndTeamData: OrganizationAndTeamData;
@@ -78,7 +88,26 @@ export interface IAutomationExecutionRepository {
     }>;
     findLatestExecutionByFilters(
         filters?: Partial<any>,
+        /** A failed read throws instead of reading as "none found". */
+        options?: LatestExecutionOptions,
     ): Promise<AutomationExecutionEntity | null>;
+    /**
+     * The PR's latest execution created before `before`, whatever its status,
+     * leaving out `excludeUuid`. A failed read throws.
+     */
+    findPreviousPullRequestExecution(params: {
+        teamAutomationId: string;
+        repositoryId: string;
+        pullRequestNumber: number;
+        excludeUuid: string;
+        before?: Date;
+    }): Promise<AutomationExecutionEntity | null>;
+    hasPullRequestExecutionWithDataKey(params: {
+        teamAutomationId: string;
+        repositoryId: string;
+        pullRequestNumber: number;
+        key: string;
+    }): Promise<boolean>;
     findStaleInProgress(
         cutoffDate: Date,
         limit?: number,

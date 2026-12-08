@@ -25,7 +25,9 @@
  */
 import {
     generateText,
+    RetryError,
     stepCountIs,
+    wrapLanguageModel,
     type LanguageModel,
     type ModelMessage,
 } from 'ai';
@@ -37,10 +39,30 @@ import { applyCacheBreakpoints } from '@libs/llm/prompt-cache';
 import { repairInvalidToolInput } from '@libs/llm/repair-tool-call';
 import { getLlmObservability } from '@libs/llm/llm-observability';
 import {
+    createStepUsageTally,
+    type AiSdkUsageInput,
+} from '@libs/llm/ai-sdk-usage';
+import { meteredRequest, reportUsage } from '@libs/llm/usage-meter';
+import { abortedInFlightAttrs } from '@libs/llm/aborted-in-flight';
+import {
     hardTimeout,
     timeoutSignal,
     AGENT_TIMEOUT_MS,
 } from '@libs/llm/llm-call';
+import {
+    classifyLLMError,
+    isTerminalCategory,
+    LlmErrorCategory,
+    retriesWereExhausted,
+} from '@libs/llm/error-classifier';
+import { RATE_LIMIT_WINDOW_BUDGET_MS, sleep } from '@libs/llm/retry-policy';
+import {
+    newWindowBudget,
+    rateLimitKey,
+    reportRateLimitOnlyIfFinal,
+    retryThroughNamedWindows,
+    waitRateLimitWindow,
+} from '@libs/llm/rate-limit-window';
 import {
     buildLangfuseTelemetry,
     toAiSdkTelemetryArgs,
@@ -48,13 +70,181 @@ import {
 } from '@libs/core/log/langfuse';
 
 /**
- * SDK-native per-step retry for the agentic loop. Some BYOK providers
- * (Neuralwatt/GLM, Synthetic, Z.AI) intermittently return empty response bodies
- * (output: null, usage.total: 0) — fast failures, so 3 retries (4 attempts)
- * survives them without extending the per-call timeout. Distinct from the
- * one-shot D-00c re-issue (that owns an error taxonomy the loop stays free of).
+ * Per-step retries for the agentic loop, after the AI SDK's own: 2 s, 4 s and
+ * 8 s apart (or the provider's retry header under a minute), on the errors
+ * the SDK marks retryable. Some BYOK providers (Neuralwatt/GLM, Synthetic,
+ * Z.AI) intermittently return empty response bodies (output: null,
+ * usage.total: 0) — fast failures, so 3 retries (4 attempts) survives them
+ * without extending the per-call timeout.
+ *
+ * A 429 that names a window is not one of these: it waits each window the
+ * limit names, as a one-shot call does (`retryThroughNamedWindows`). With a
+ * count of four, steps sharing one per-minute limit gave up on 429s the
+ * limit admitted a window later (#2130 QA of #2803). A spent key or a bad
+ * key is never retried: the fallback, if any, serves at once.
  */
 const AGENT_STEP_MAX_RETRIES = 3;
+const AGENT_STEP_FIRST_BACKOFF_MS = 2_000;
+
+/** The AI SDK's own test for a retryable failure (an API call or gateway
+ *  error it flagged), read without importing its provider packages. */
+function sdkWouldRetry(err: unknown): boolean {
+    return (
+        err instanceof Error &&
+        (err as { isRetryable?: unknown }).isRetryable === true
+    );
+}
+
+function isAbortError(err: unknown): boolean {
+    return (
+        err instanceof Error &&
+        (err.name === 'AbortError' ||
+            err.name === 'ResponseAborted' ||
+            err.name === 'TimeoutError')
+    );
+}
+
+/** A retry header under a minute, as the AI SDK reads it
+ *  (`getRetryDelayInMs`), else the backoff. */
+function retryHeaderDelayMs(err: unknown, backoffMs: number): number {
+    const headers = (err as { responseHeaders?: Record<string, string> })
+        ?.responseHeaders;
+    if (!headers) return backoffMs;
+    let ms: number | undefined;
+    const retryAfterMs = parseFloat(headers['retry-after-ms'] ?? '');
+    if (!Number.isNaN(retryAfterMs)) ms = retryAfterMs;
+    const retryAfter = headers['retry-after'];
+    if (ms === undefined && retryAfter) {
+        const seconds = parseFloat(retryAfter);
+        ms = Number.isNaN(seconds)
+            ? Date.parse(retryAfter) - Date.now()
+            : seconds * 1000;
+    }
+    return ms !== undefined &&
+        !Number.isNaN(ms) &&
+        ms >= 0 &&
+        (ms < 60_000 || ms < backoffMs)
+        ? ms
+        : backoffMs;
+}
+
+function errorText(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * One step's model request with the loop's retries. Throws what the AI SDK's
+ * retry threw: the error itself when it was the only attempt, else a
+ * `RetryError` carrying every attempt — `maxRetriesExceeded` when the retries
+ * (or the named windows) ran out, so the failover reads it as exhausted.
+ */
+function requestWithStepRetries<T>(
+    request: () => PromiseLike<T>,
+    signal: AbortSignal | undefined,
+    provider: string | undefined,
+    limit: StepLimit,
+): Promise<T> {
+    // A 429 the step recovered from is not an error to report to the org.
+    return reportRateLimitOnlyIfFinal(() =>
+        stepRetries(request, signal, provider, limit),
+    );
+}
+
+/** The limit a loop's requests share, and how long a step may wait its turn
+ *  in it: 180 s when the slot has a fallback to move to, so the failover is
+ *  not held back by a busy queue. */
+interface StepLimit {
+    key: string | undefined;
+    totalMs: number | undefined;
+}
+
+async function stepRetries<T>(
+    request: () => PromiseLike<T>,
+    signal: AbortSignal | undefined,
+    provider: string | undefined,
+    limit: StepLimit,
+): Promise<T> {
+    const errors: unknown[] = [];
+    const budget = newWindowBudget(limit.key, limit.totalMs);
+    let attempts = 0;
+    let backoffs = 0;
+    let backoffMs = AGENT_STEP_FIRST_BACKOFF_MS;
+    const attempt = async () => {
+        attempts++;
+        try {
+            return await request();
+        } catch (err) {
+            errors.push(err);
+            throw err;
+        }
+    };
+    const exhausted = (err: unknown) =>
+        new RetryError({
+            message: `Failed after ${attempts} attempts. Last error: ${errorText(err)}`,
+            reason: 'maxRetriesExceeded',
+            errors,
+        });
+    for (;;) {
+        try {
+            return await retryThroughNamedWindows(attempt, {
+                signal,
+                provider,
+                budget,
+            });
+        } catch (err) {
+            if (isAbortError(err) || signal?.aborted) throw err;
+            if (retriesWereExhausted(err)) {
+                throw attempts > 1 ? exhausted(err) : err;
+            }
+            const { category } = classifyLLMError(err, provider);
+            if (isTerminalCategory(category) || !sdkWouldRetry(err)) {
+                if (attempts === 1) throw err;
+                throw new RetryError({
+                    message: `Failed after ${attempts} attempts with non-retryable error: '${errorText(err)}'`,
+                    reason: 'errorNotRetryable',
+                    errors,
+                });
+            }
+            if (backoffs >= AGENT_STEP_MAX_RETRIES) throw exhausted(err);
+            backoffs++;
+            const wait = retryHeaderDelayMs(err, backoffMs);
+            backoffMs *= 2;
+            if (category === LlmErrorCategory.RATE_LIMIT) {
+                await waitRateLimitWindow(wait, signal, err);
+            } else {
+                await sleep(wait, signal);
+            }
+        }
+    }
+}
+
+/** The model with the loop's step retries around each request it sends. */
+function withStepRetries(
+    model: unknown,
+    provider: string | undefined,
+    limit: StepLimit,
+) {
+    if (
+        !model ||
+        typeof model !== 'object' ||
+        typeof (model as { doGenerate?: unknown }).doGenerate !== 'function'
+    ) {
+        return undefined;
+    }
+    return wrapLanguageModel({
+        model: model as any,
+        middleware: {
+            specificationVersion: 'v3',
+            wrapGenerate: ({ doGenerate, params }: any) =>
+                requestWithStepRetries(
+                    doGenerate,
+                    params?.abortSignal,
+                    provider,
+                    limit,
+                ),
+        } as any,
+    });
+}
 
 /** The loop seams the harness runner builds from its policies. Forwarded VERBATIM
  *  to `generateText` — this file does not interpret them (no harness knowledge). */
@@ -172,7 +362,14 @@ export async function runAgentLoopCall(
     // structured-review-call). This gives the loop the same floor, and the 5s
     // grace inside `hardTimeout` is what orders them: abort first, race only if
     // the abort was ignored.
-    const signal = callerSignal ?? timeoutSignal(hardTimeoutMs);
+    //
+    // A caller's signal is wrapped in one of this call's own: heavy mode hands
+    // every lens the same signal, and the BYOK limiter marks the signal it
+    // dequeues on an abort (`wasAbortedBeforeSlot`). On a shared object one
+    // queued lens would hide the in-flight abort of every other lens (#2389).
+    const signal = callerSignal
+        ? AbortSignal.any([callerSignal])
+        : timeoutSignal(hardTimeoutMs);
     const temperature = params.temperature ?? inv.callOptions.temperature;
     const maxOutputTokens =
         inv.callOptions.maxOutputTokens ?? params.maxOutputTokens;
@@ -204,10 +401,75 @@ export async function runAgentLoopCall(
         ...(organizationId ? { organizationId } : {}),
     };
 
+    const observability = getLlmObservability();
+    const usageSpan = <T>(
+        name: string,
+        exec: () => Promise<T>,
+        traced: boolean,
+        span: string = name,
+        usageOnError?: () => AiSdkUsageInput,
+        attrsOnError?: (err: unknown) => Record<string, unknown> | undefined,
+    ): Promise<T> =>
+        observability
+            ? observability.runAiSdkLLMInSpan<any>({
+                  spanName: span,
+                  runName: name,
+                  model: inv.modelName,
+                  byokModelId: identity.byokModelId,
+                  credentialId: identity.credentialId,
+                  // Routing task + fallback flag the slot carried down from
+                  // resolveTaskSlot (route = the LlmTask, not the tier).
+                  route: slot?.route,
+                  usedFallback: slot?.usedFallback,
+                  traced,
+                  attrs: spanAttrs,
+                  exec,
+                  usageOnError,
+                  attrsOnError,
+              })
+            : exec();
+
+    // The steps the provider already answered, so a loop that throws after them
+    // (an abort) still reports their usage to its own span (#2389). Kept off the
+    // error: heavy mode aborts its lenses with the generalist's error object, and
+    // usage stored on it would be read again by every lens's span.
+    const finishedSteps = createStepUsageTally();
+    // The prompt of the step whose request is out and not answered yet, so an
+    // abort that lands on it is recorded as a known gap, never billed (#2389).
+    // Kept by reference and tokenized only if that abort happens.
+    let inFlightPrompt: { system: unknown; messages: unknown } | undefined;
+    const prepareStep = async (opts: any) => {
+        const directive: any = await loop.prepareStep?.(opts);
+        inFlightPrompt = {
+            system: directive?.system ?? systemArg,
+            messages: directive?.messages ?? opts?.messages,
+        };
+        return directive;
+    };
+    const onStepFinish = (event: any) => {
+        inFlightPrompt = undefined;
+        finishedSteps.add(event?.usage);
+        reportUsage(event?.usage, { modelName: inv.modelName, runName });
+        return loop.onStepFinish?.(event);
+    };
+
+    // The step retries live around the model, so the SDK's own are off. A
+    // model handle that is only an id (no request of its own to wrap) keeps
+    // the SDK's retries, as before.
+    const retrying = withStepRetries(
+        inv.model,
+        params.provider ?? slot?.provider,
+        {
+            key: rateLimitKey(slot, organizationId),
+            totalMs: (slot as { fallback?: unknown } | undefined)?.fallback
+                ? RATE_LIMIT_WINDOW_BUDGET_MS
+                : undefined,
+        },
+    );
     const exec = () =>
         generateText({
-            model: inv.model as any,
-            maxRetries: AGENT_STEP_MAX_RETRIES,
+            model: (retrying ?? inv.model) as any,
+            maxRetries: retrying ? 0 : AGENT_STEP_MAX_RETRIES,
             system: systemArg,
             messages: callMessages,
             tools: callTools as any,
@@ -228,12 +490,31 @@ export async function runAgentLoopCall(
                     toolCall: opts.toolCall,
                     inputSchema: opts.inputSchema,
                     error: opts.error,
+                    inSpan: (repair) =>
+                        usageSpan(
+                            `${runName}-tool-repair`,
+                            () =>
+                                meteredRequest(
+                                    repair,
+                                    inv.modelName,
+                                    `${runName}-tool-repair`,
+                                ),
+                            false,
+                        ),
+                    logContext: {
+                        organizationId,
+                        teamId: attrs?.teamId as string | undefined,
+                        prNumber: attrs?.prNumber as number | undefined,
+                    },
                 })) as any,
             // Loop seams from the runner's policies — forwarded verbatim, plus the
             // hard step ceiling the harness always wants.
-            stopWhen: [...((loop.stopWhen as any[]) ?? []), stepCountIs(loop.maxSteps)],
-            ...(loop.prepareStep ? { prepareStep: loop.prepareStep as any } : {}),
-            ...(loop.onStepFinish ? { onStepFinish: loop.onStepFinish as any } : {}),
+            stopWhen: [
+                ...((loop.stopWhen as any[]) ?? []),
+                stepCountIs(loop.maxSteps),
+            ],
+            prepareStep,
+            onStepFinish,
             ...(telemetryMetadata
                 ? toAiSdkTelemetryArgs(
                       buildLangfuseTelemetry(runName, telemetryMetadata),
@@ -242,26 +523,17 @@ export async function runAgentLoopCall(
         } as any);
 
     // ── ONE observability span — records the run's aggregate usage. Absent port
-    // (a bare unit test) runs directly, still gets the model/loop, just no span. ──
-    const observability = getLlmObservability();
+    // (a bare unit test) runs directly, still gets the model/loop, just no span.
+    // Traced under the same condition that turns the SDK telemetry on above. ──
     const run = () =>
-        observability
-        ? observability.runAiSdkLLMInSpan<any>({
-              spanName: spanName ?? runName,
-              runName,
-              model: inv.modelName,
-              byokModelId: identity.byokModelId,
-              credentialId: identity.credentialId,
-              // Routing task + fallback flag the slot carried down from
-              // resolveTaskSlot (route = the LlmTask, not the tier).
-              route: slot?.route,
-              usedFallback: slot?.usedFallback,
-              // Same condition that turns the SDK telemetry on above.
-              traced: !!telemetryMetadata,
-              attrs: spanAttrs,
-              exec,
-          })
-        : exec();
+        usageSpan(
+            runName,
+            exec,
+            !!telemetryMetadata,
+            spanName ?? runName,
+            finishedSteps.total,
+            () => abortedInFlightAttrs(signal, () => inFlightPrompt),
+        );
 
     // Belt over the AbortSignal suspenders. `signal` above is a REQUEST: several
     // OpenAI-compatible proxies accept the connection, ignore the abort and

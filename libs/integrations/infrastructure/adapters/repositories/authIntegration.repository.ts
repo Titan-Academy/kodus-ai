@@ -33,11 +33,12 @@ export class AuthIntegrationRepository implements IAuthIntegrationRepository {
 
             const findOptions: FindManyOptions<AuthIntegrationModel> = {
                 where: { ...otherFilterAttributes },
-                relations: [
-                    'organization',
-                    'organization.teams',
-                    'integration',
-                ],
+                relations: {
+                    organization: {
+                        teams: true,
+                    },
+                    integration: true,
+                },
             };
 
             // Adds organization condition, if defined
@@ -96,6 +97,7 @@ export class AuthIntegrationRepository implements IAuthIntegrationRepository {
                 organization,
                 team,
                 integration,
+                authDetails,
                 ...otherFilterAttributes
             } = filter || {};
 
@@ -111,24 +113,47 @@ export class AuthIntegrationRepository implements IAuthIntegrationRepository {
                 integration,
             );
 
+            // Same matching as findOne: authDetails by JSON containment, and
+            // the organization and workspace loaded so callers can tell links
+            // apart.
             const findOptions: FindManyOptions<AuthIntegrationModel> = {
                 where: {
                     ...otherFilterAttributes,
                     ...organizationCondition,
                     ...teamCondition,
                     ...integrationCondition,
+                    ...(authDetails && Object.keys(authDetails).length > 0
+                        ? {
+                              authDetails: Raw(
+                                  (alias) => `${alias} @> :authDetails`,
+                                  { authDetails: JSON.stringify(authDetails) },
+                              ),
+                          }
+                        : {}),
+                },
+                relations: {
+                    organization: true,
+                    team: true,
                 },
             };
 
             const authIntegrations =
                 await this.authIntegrationRepository.find(findOptions);
 
-            return mapSimpleModelToEntity(
-                authIntegrations,
-                AuthIntegrationEntity,
+            // One entity per row. mapSimpleModelToEntity maps a single model:
+            // handed the array, it read the indexes and returned one empty
+            // entity, so no caller ever saw a row's organization.
+            return authIntegrations.map((model) =>
+                mapSimpleModelToEntity<
+                    AuthIntegrationModel,
+                    AuthIntegrationEntity
+                >(model, AuthIntegrationEntity),
             );
         } catch (error) {
-            console.log(error);
+            // Rethrown, as findOne does: "no rows" must never stand in for
+            // "could not read" (the GitHub App link check relies on it).
+            console.error('Error while fetching AuthIntegrations:', error);
+            throw error;
         }
     }
 
@@ -248,7 +273,9 @@ export class AuthIntegrationRepository implements IAuthIntegrationRepository {
     ): Promise<string | undefined> {
         try {
             const findOptions: FindManyOptions<AuthIntegrationModel> = {
-                relations: ['integration'],
+                relations: {
+                    integration: true,
+                },
                 where: {
                     authDetails: Raw((alias) => `${alias} @> :authDetails`, {
                         authDetails: JSON.stringify(authDetails),

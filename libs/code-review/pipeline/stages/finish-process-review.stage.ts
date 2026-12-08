@@ -1,3 +1,12 @@
+import { humanReviewCandidate } from '@libs/code-review/domain/approval/ready-for-human-review';
+import { deliveredReviewFindingsHoldReason } from '@libs/code-review/domain/approval/verify-delivered-review-findings';
+import {
+    PULL_REQUESTS_SERVICE_TOKEN,
+    IPullRequestsService,
+} from '@libs/platformData/domain/pullRequests/contracts/pullRequests.service.contracts';
+import { ImplementationStatus } from '@libs/platformData/domain/pullRequests/enums/implementationStatus.enum';
+import { PlatformType } from '@libs/core/domain/enums/platform-type.enum';
+import { usesNamedApprovalPolicies } from '@libs/code-review/domain/approval/migrate-review-settings';
 import { BasePipelineStage } from '@libs/core/infrastructure/pipeline/abstracts/base-stage.abstract';
 import { StageVisibility } from '@libs/core/infrastructure/pipeline/enums/stage-visibility.enum';
 import { Injectable } from '@nestjs/common';
@@ -5,14 +14,19 @@ import { CodeManagementService } from '@libs/platform/infrastructure/adapters/se
 import { createLogger } from '@libs/core/log/logger';
 import { OrganizationAndTeamData } from '@libs/core/infrastructure/config/types/general/organizationAndTeamData';
 import { CommentResult } from '@libs/core/infrastructure/config/types/general/codeReview.type';
+import { DeliveryStatus } from '@libs/platformData/domain/pullRequests/enums/deliveryStatus.enum';
 import { PullRequestReviewState } from '@libs/platform/domain/platformIntegrations/types/codeManagement/pullRequests.type';
 import { NotificationService } from '@libs/notifications/application/notification.service';
 import { PrAuthorRecipientResolver } from '@libs/notifications/application/pr-author-recipient.resolver';
 import { NotificationEvent } from '@libs/notifications/domain/catalog/events';
+import { approvalPrMetadataKey } from '@libs/code-review/domain/approval/approval-pr-metadata';
 // SeverityLevel no longer used — request changes is driven by level classification
 import { CodeReviewPipelineContext } from '../context/code-review-pipeline.context';
-import { SUMMARY_GENERATION_FAILED_REASON } from './finish-comments.stage';
+import { reviewErrorsBlockApproval } from '@libs/code-review/domain/approval/review-approval-errors';
 import type { ApprovalDecision } from '@libs/code-review/domain/approval/approval-decision';
+import { isCriticalFinding } from '@libs/code-review/domain/approval/own-change-request';
+import { OwnChangeRequestService } from '../services/own-change-request.service';
+import { reviewsOnlyIgnoredFiles } from '@libs/code-review/infrastructure/agents/custom-agents/custom-agent-scope';
 import {
     approvalPolicyForPlatform,
     approvalPolicyFromConfig,
@@ -38,6 +52,9 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
         private readonly prAuthorRecipientResolver: PrAuthorRecipientResolver,
         @Inject(COMMENT_MANAGER_SERVICE_TOKEN)
         private readonly commentManagerService: ICommentManagerService,
+        private readonly ownChangeRequest: OwnChangeRequestService,
+        @Inject(PULL_REQUESTS_SERVICE_TOKEN)
+        private readonly pullRequests?: IPullRequestsService,
     ) {
         super();
     }
@@ -66,15 +83,28 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
                 context.approvalDecision?.kind === 'out-of-scope')
         ) {
             try {
-                const dismissed =
-                    await this.codeManagementService.dismissOwnPullRequestApprovals(
-                        {
-                            organizationAndTeamData,
-                            repository,
-                            prNumber,
-                            reason: context.approvalDecision.reason,
-                        },
+                const policyNoMatch =
+                    usesNamedApprovalPolicies(codeReviewConfig) &&
+                    context.approvalDecision.kind === 'out-of-scope';
+                const dismissed = policyNoMatch
+                    ? 0
+                    : await this.codeManagementService.dismissOwnPullRequestApprovals(
+                          {
+                              organizationAndTeamData,
+                              repository,
+                              prNumber,
+                              reason: context.approvalDecision.reason,
+                          },
+                      );
+                if (context.approvalDecision.kind === 'hold') {
+                    await this.commentManagerService.postApprovalReason(
+                        organizationAndTeamData,
+                        prNumber,
+                        repository,
+                        context.approvalDecision.reason,
+                        'hold',
                     );
+                }
                 // Out of scope: a PR Kody approved says why it no longer is;
                 // one that never had a reason note keeps not getting one, but
                 // an earlier note (an old hold reason) is brought up to date.
@@ -86,7 +116,12 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
                             repository,
                             context.approvalDecision.reason,
                             'hold',
-                            { onlyIfPresent: dismissed === 0 },
+                            {
+                                onlyIfPresent:
+                                    !usesNamedApprovalPolicies(
+                                        codeReviewConfig,
+                                    ) && dismissed === 0,
+                            },
                         );
                     } catch (error) {
                         this.logger.warn({
@@ -163,12 +198,7 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
         // — proved with a regression test before this fix (a clean PR with
         // ONLY that error never called approvePullRequest). Every OTHER
         // partial/critical error still blocks, unchanged.
-        const reviewHasFailures = (context.errors ?? []).some(
-            (e) =>
-                e?.metadata?.reason !== SUMMARY_GENERATION_FAILED_REASON &&
-                ((e?.severity ?? 'critical') === 'critical' ||
-                    e?.severity === 'partial'),
-        );
+        const reviewHasFailures = reviewErrorsBlockApproval(context.errors);
 
         // `@kody -v <agent>` runs one custom agent and none of the built-in
         // ones (#2172): finding nothing there says nothing about the PR as a
@@ -178,14 +208,18 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
             context.platformType,
         );
         const requiresConditionalDecision = !!(
+            usesNamedApprovalPolicies(codeReviewConfig) ||
+            !!codeReviewConfig.reviewSettingsError ||
             approvalPolicy.labels?.length ||
             approvalPolicy.authors?.length ||
             approvalPolicy.assessRisk ||
             approvalPolicy.sensitivePaths?.length
         );
+        const approvalAttemptAt = new Date().toISOString();
         const approved = await this.approvePullRequest(
             codeReviewConfig.pullRequestApprovalActive &&
-                !context.onlyCustomAgent,
+                !context.onlyCustomAgent &&
+                !reviewsOnlyIgnoredFiles(context),
             lineComments.length +
                 (requiresConditionalDecision
                     ? (context.prLevelCommentResults?.length ?? 0)
@@ -210,6 +244,20 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
                         repository,
                         context.approvalDecision.reason,
                         'approve',
+                        context.approvalDecision.reviewedHeadSha &&
+                            context.approvalDecision.reviewedBaseSha
+                            ? {
+                                  confirmedApproval: {
+                                      occurredAt: approvalAttemptAt,
+                                      headSha:
+                                          context.approvalDecision
+                                              .reviewedHeadSha,
+                                      baseSha:
+                                          context.approvalDecision
+                                              .reviewedBaseSha,
+                                  },
+                              }
+                            : undefined,
                     );
                 } catch (error) {
                     this.logger.warn({
@@ -232,6 +280,44 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
             await this.notifyAutoApproved(context);
         }
 
+        if (!approved && context.approvalDecision?.kind === 'approve') {
+            const reason =
+                'Automatic approval could not be confirmed. Run a new review if the PR changed.';
+            context = this.updateContext(context, (draft) => {
+                draft.approvalDecision = {
+                    ...context.approvalDecision,
+                    kind: 'hold',
+                    reason,
+                };
+            });
+            try {
+                const status =
+                    await this.codeManagementService.getReviewStatusByPullRequest(
+                        { organizationAndTeamData, repository, prNumber },
+                    );
+                // An existing host approval is not a submission by this run.
+                // Preserve its note while recording that this run did not approve.
+                if (status !== PullRequestReviewState.APPROVED)
+                    await this.commentManagerService.postApprovalReason(
+                        organizationAndTeamData,
+                        prNumber,
+                        repository,
+                        reason,
+                        'hold',
+                    );
+            } catch (error) {
+                context = this.updateContext(context, (draft) => {
+                    draft.errors ??= [];
+                    draft.errors.push({
+                        stage: this.stageName,
+                        substage: 'approval-reason-publication',
+                        severity: 'partial',
+                        error,
+                    });
+                });
+            }
+        }
+
         this.logger.log({
             message: `Finished processing PR#${pullRequest.number}`,
             context: this.stageName,
@@ -242,7 +328,84 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
             },
         });
 
-        return context;
+        if (!humanReviewCandidate(context)) return context;
+        try {
+            const request = { organizationAndTeamData, repository, prNumber };
+            const stored = await this.pullRequests?.findByNumberAndRepositoryId(
+                prNumber,
+                repository.id,
+                organizationAndTeamData,
+                {
+                    'files.suggestions.comment': 1,
+                    'files.suggestions.deliveryStatus': 1,
+                    'files.suggestions.implementationStatus': 1,
+                },
+            );
+            if (!stored) return context;
+            const pending = stored.files
+                .flatMap((file) => file.suggestions ?? [])
+                .filter(
+                    (suggestion) =>
+                        suggestion.deliveryStatus === DeliveryStatus.SENT &&
+                        suggestion.implementationStatus !==
+                            ImplementationStatus.IMPLEMENTED,
+                );
+            const hold = await deliveredReviewFindingsHoldReason(
+                pending,
+                { lineFindings: 0 },
+                context.platformType,
+                () =>
+                    context.platformType === PlatformType.GITHUB
+                        ? this.codeManagementService.getPullRequestReviewThreads(
+                              request,
+                              context.platformType,
+                          )
+                        : this.codeManagementService.getPullRequestReviewComments(
+                              request,
+                              context.platformType,
+                          ),
+            );
+            if (hold && hold !== 'Review findings remain unresolved.')
+                return context;
+            const live = await this.codeManagementService.getPullRequest(
+                {
+                    ...request,
+                    includeLabels:
+                        !!hold ||
+                        !!context.approvalDecision?.reviewedMetadataKey,
+                },
+                context.platformType,
+            );
+            if (
+                live?.head?.sha !== pullRequest.head.sha ||
+                live?.base?.sha !== pullRequest.base.sha ||
+                live.state !== 'open'
+            )
+                return context;
+            if (
+                context.approvalDecision?.reviewedMetadataKey &&
+                approvalPrMetadataKey(live) !==
+                    context.approvalDecision.reviewedMetadataKey
+            )
+                return context;
+            return this.updateContext(context, (draft) => {
+                if (hold) {
+                    draft.unresolvedHumanReview = {
+                        commentIds: pending.map((item) =>
+                            String(item.comment.id),
+                        ),
+                        metadataKey: approvalPrMetadataKey(live),
+                    };
+                } else draft.noPendingReviewFindings = true;
+            });
+        } catch {
+            this.logger.warn({
+                message: 'Could not verify human review readiness',
+                context: this.stageName,
+                metadata: approvalMetadata,
+            });
+            return context;
+        }
     }
 
     /**
@@ -260,13 +423,59 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
                 return;
             }
 
-            const criticalComments = lineComments.filter((comment) => {
-                const severity =
-                    comment.comment.suggestion?.severity?.toLowerCase();
-                return severity === 'critical';
-            });
+            // A finding that never reached the PR could never be resolved
+            // there, so only delivered ones are behind the request.
+            const criticalComments = lineComments.filter(
+                (comment) =>
+                    comment.deliveryStatus === DeliveryStatus.SENT &&
+                    !!comment.comment.suggestion &&
+                    isCriticalFinding(comment.comment.suggestion),
+            );
 
             if (criticalComments.length === 0) {
+                return;
+            }
+
+            // Recorded before it is made: the record is what lets the request
+            // leave later, with or without an approval.
+            const findings = criticalComments.map((comment) => {
+                const commentId = comment.codeReviewFeedbackData?.commentId;
+                return {
+                    suggestionId:
+                        comment.comment.suggestion?.id ||
+                        comment.codeReviewFeedbackData?.suggestionId ||
+                        '',
+                    commentId:
+                        commentId === undefined || commentId === null
+                            ? ''
+                            : String(commentId),
+                };
+            });
+            const requestedAt = await this.ownChangeRequest.record({
+                organizationAndTeamData,
+                repository,
+                prNumber,
+                suggestionIds: findings
+                    .map((finding) => finding.suggestionId)
+                    .filter(Boolean),
+                commentIds: findings
+                    .map((finding) => finding.commentId)
+                    .filter(Boolean),
+                findingComments: findings.filter(
+                    (finding) => finding.suggestionId && finding.commentId,
+                ),
+            });
+            if (!requestedAt) {
+                this.logger.warn({
+                    message: `Not requesting changes for PR#${prNumber}: the request could not be recorded, so it could never be taken back`,
+                    context: this.stageName,
+                    metadata: {
+                        organizationAndTeamData,
+                        repositoryId: repository.id,
+                        prNumber,
+                        criticalComments: criticalComments.length,
+                    },
+                });
                 return;
             }
 
@@ -275,12 +484,25 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
                 context: this.stageName,
             });
 
-            await this.codeManagementService.requestChangesPullRequest({
-                organizationAndTeamData,
-                prNumber,
-                repository,
-                criticalComments,
-            });
+            const requested =
+                await this.codeManagementService.requestChangesPullRequest({
+                    organizationAndTeamData,
+                    prNumber,
+                    repository,
+                    criticalComments,
+                });
+            const summaryCommentId = requested
+                ? requested.summaryCommentId
+                : undefined;
+            if (summaryCommentId) {
+                await this.ownChangeRequest.recordSummary({
+                    organizationAndTeamData,
+                    repository,
+                    prNumber,
+                    requestedAt,
+                    summaryCommentId,
+                });
+            }
         } catch (error) {
             this.logger.error({
                 message: `Error requesting changes for PR#${prNumber}`,
@@ -362,6 +584,27 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
                 return false;
             }
 
+            if (approvalDecision?.reviewedHeadSha) {
+                const current = await this.codeManagementService.getPullRequest(
+                    {
+                        organizationAndTeamData,
+                        prNumber,
+                        repository,
+                        ...(approvalDecision.reviewedMetadataKey
+                            ? { includeLabels: true }
+                            : {}),
+                    },
+                );
+                if (
+                    current?.head?.sha !== approvalDecision.reviewedHeadSha ||
+                    current?.base?.sha !== approvalDecision.reviewedBaseSha ||
+                    (approvalDecision.reviewedMetadataKey &&
+                        approvalPrMetadataKey(current) !==
+                            approvalDecision.reviewedMetadataKey)
+                )
+                    return false;
+            }
+
             const message =
                 status === PullRequestReviewState.CHANGES_REQUESTED
                     ? `Clearing previous requested changes by approving PR#${prNumber}.`
@@ -377,6 +620,9 @@ export class RequestChangesOrApproveStage extends BasePipelineStage<CodeReviewPi
                 organizationAndTeamData,
                 prNumber,
                 repository,
+                ...(approvalDecision?.reviewedHeadSha
+                    ? { headSha: approvalDecision.reviewedHeadSha }
+                    : {}),
             });
             return true;
         } catch (error) {

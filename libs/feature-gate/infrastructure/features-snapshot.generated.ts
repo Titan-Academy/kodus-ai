@@ -5,7 +5,7 @@ import type { FeaturesSnapshot } from '../domain/snapshot.types';
 
 export const FEATURES_SNAPSHOT: FeaturesSnapshot = {
     "schema_version": 1,
-    "generated_at": "2026-10-23T18:39:31.119Z",
+    "generated_at": "2026-11-26T20:26:21.144Z",
     "source": "manual",
     "features": {
         "conditional-pr-approval": {
@@ -24,6 +24,14 @@ export const FEATURES_SNAPSHOT: FeaturesSnapshot = {
             "audience": [
                 "cloud",
                 "self-hosted"
+            ]
+        },
+        "deep-scan": {
+            "name": "Deep scan",
+            "stage": "alpha",
+            "description": "Scan a whole repository for exploitable vulnerabilities on demand, with findings, attack paths and reproduction tests in Kody Issues.",
+            "audience": [
+                "cloud"
             ]
         },
         "deterministic-evidence": {
@@ -68,6 +76,15 @@ export const FEATURES_SNAPSHOT: FeaturesSnapshot = {
             "description": "Use sanitized decisions distilled from local coding-agent sessions as repository-scoped context for Kody code reviews.",
             "audience": [
                 "cloud"
+            ]
+        },
+        "ultra-review": {
+            "name": "Ultra review",
+            "stage": "alpha",
+            "description": "Run the Heavy review on three of your own models and merge their comments into one review, for the pull requests where a second and third opinion are worth the extra model calls.",
+            "audience": [
+                "cloud",
+                "self-hosted"
             ]
         }
     }

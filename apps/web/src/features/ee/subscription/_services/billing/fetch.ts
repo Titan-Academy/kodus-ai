@@ -13,6 +13,7 @@ import type {
     PlanType,
     TrialExtensionRequest,
     TrialExtensionRequestResult,
+    TrialTerms,
     TrialUnlock,
     TrialUnlockSignals,
 } from "./types";
@@ -28,8 +29,18 @@ type OrganizationMember = {
     type?: "user" | "bot";
 };
 
+/**
+ * `complete` is true only when the platform answered in full. Anyone missing
+ * from an incomplete list may still be in the organization.
+ */
 export type OrganizationMemberListResult =
-    | { status: "ok"; members: Array<OrganizationMember> }
+    | {
+          status: "ok";
+          complete: boolean;
+          members: Array<OrganizationMember>;
+          /** Seat holders checked with the provider and not found. */
+          absentSeatHolderIds?: Array<string>;
+      }
     | { status: "unavailable"; members: [] };
 
 /**
@@ -43,50 +54,134 @@ export const MEMBERS_UNAVAILABLE: OrganizationMemberListResult = {
 };
 
 /**
- * Tolerates the pre-status response shape so a rolling deploy where the web app
- * is ahead of the API does not report every member as removed from the org.
+ * Tolerates older response shapes so a rolling deploy where the web app is
+ * ahead of the API does not report every member as removed from the org. A
+ * response without `complete` is never read as complete.
  */
 const toMemberListResult = (
     response: unknown,
 ): OrganizationMemberListResult => {
     if (Array.isArray(response)) {
         return response.length > 0
-            ? { status: "ok", members: response as Array<OrganizationMember> }
+            ? {
+                  status: "ok",
+                  complete: false,
+                  members: response as Array<OrganizationMember>,
+              }
             : { status: "unavailable", members: [] };
     }
 
-    const result = response as OrganizationMemberListResult | undefined;
+    const result = response as
+        | {
+              status?: string;
+              complete?: unknown;
+              members?: unknown;
+              absentSeatHolderIds?: unknown;
+          }
+        | undefined;
 
     if (result?.status === "ok" && Array.isArray(result.members)) {
-        return { status: "ok", members: result.members };
+        return {
+            status: "ok",
+            complete: result.complete === true,
+            members: result.members as Array<OrganizationMember>,
+            ...(Array.isArray(result.absentSeatHolderIds) && {
+                absentSeatHolderIds: result.absentSeatHolderIds.map(String),
+            }),
+        };
     }
 
     return { status: "unavailable", members: [] };
 };
 
-export const getOrganizationMembers = async (params: { teamId: string }) => {
+export const getOrganizationMembers = async (params: {
+    teamId: string;
+    connectionId?: string;
+}) => {
     const response = await authorizedFetch<unknown>(
         pathToApiUrl("/code-management/organization-members"),
         {
-            params: { teamId: params.teamId },
+            params: {
+                teamId: params.teamId,
+                connectionId: params.connectionId,
+            },
         },
     );
 
     return toMemberListResult(response);
 };
 
+/** git id → stored name; ids that never opened a PR are absent. */
+export const getOrganizationMemberLabels = async (params: {
+    teamId: string;
+    ids: Array<string>;
+}): Promise<Record<string, string>> => {
+    if (params.ids.length === 0) return {};
+
+    const response = await authorizedFetch<unknown>(
+        pathToApiUrl("/code-management/organization-members/labels"),
+        {
+            params: { teamId: params.teamId, ids: params.ids.join(",") },
+        },
+    );
+
+    return response && typeof response === "object" && !Array.isArray(response)
+        ? (response as Record<string, string>)
+        : {};
+};
+
 export const refreshOrganizationMembers = async (params: {
     teamId: string;
+    connectionId?: string;
 }) => {
     const response = await authorizedFetch<unknown>(
         pathToApiUrl("/code-management/organization-members/refresh"),
         {
             method: "POST",
-            params: { teamId: params.teamId },
+            params: {
+                teamId: params.teamId,
+                connectionId: params.connectionId,
+            },
         },
     );
 
     return toMemberListResult(response);
+};
+
+/**
+ * Length and Kodus-paid reviews of a trial started now, so onboarding shows
+ * billing's config instead of numbers of its own.
+ *
+ * `null` only for definite answers: self-hosted (no billing), a billing build
+ * without the route (404), or a payload missing either number. Anything else
+ * (5xx, timeout, network) throws, so the query retries instead of caching a
+ * transient failure as "no terms".
+ */
+export const getTrialTerms = async (): Promise<TrialTerms | null> => {
+    if (isSelfHosted) return null;
+
+    let terms: Partial<TrialTerms> | null | undefined;
+    try {
+        terms = await billingFetch<Partial<TrialTerms> | null | undefined>(
+            `trial-terms`,
+        );
+    } catch (error) {
+        if ((error as { statusCode?: number } | null)?.statusCode === 404) {
+            return null;
+        }
+        throw error;
+    }
+
+    if (
+        typeof terms?.trialDays !== "number" ||
+        typeof terms.trialReviewCreditsIncluded !== "number"
+    ) {
+        return null;
+    }
+    return {
+        trialDays: terms.trialDays,
+        trialReviewCreditsIncluded: terms.trialReviewCreditsIncluded,
+    };
 };
 
 export const startTeamTrial = async (params: {
@@ -127,6 +222,7 @@ export const createCheckoutSession = async (params: {
     teamId: string;
     quantity: number;
     planId: string;
+    connectionId?: string;
 }) => {
     const organizationId = await getOrganizationId();
 
@@ -137,6 +233,7 @@ export const createCheckoutSession = async (params: {
             teamId: params.teamId,
             quantity: params.quantity,
             planType: params.planId,
+            connectionId: params.connectionId,
         }),
     });
 };
@@ -155,13 +252,15 @@ export type UserWithLicense = {
     status?: "active" | "inactive";
 };
 
-export const getUsersWithLicense = async (
-    params: { teamId: string },
-): Promise<Array<UserWithLicense>> => {
+export const getUsersWithLicense = async (params: {
+    teamId: string;
+    connectionId?: string;
+}): Promise<Array<UserWithLicense>> => {
     if (isSelfHosted) {
         try {
             return await authorizedFetch<Array<UserWithLicense>>(
                 pathToApiUrl("/license/users"),
+                { params: { connectionId: params.connectionId } },
             );
         } catch {
             return [];
@@ -170,7 +269,11 @@ export const getUsersWithLicense = async (
 
     const organizationId = await getOrganizationId();
     return billingFetch<Array<UserWithLicense>>(`users-with-license`, {
-        params: { organizationId, teamId: params.teamId },
+        params: {
+            organizationId,
+            teamId: params.teamId,
+            connectionId: params.connectionId,
+        },
     });
 };
 
@@ -181,16 +284,25 @@ export type PruneSeatsResult = {
     failed: string[];
 };
 
-export const getRemovableSeats = async (params: { teamId: string }) => {
+export const getRemovableSeats = async (params: {
+    teamId: string;
+    connectionId?: string;
+}) => {
     return authorizedFetch<PruneSeatsResult>(
         pathToApiUrl("/license/removable-seats"),
-        { params: { teamId: params.teamId } },
+        {
+            params: {
+                teamId: params.teamId,
+                connectionId: params.connectionId,
+            },
+        },
     );
 };
 
 export const pruneRemovedSeats = async (params: {
     teamId: string;
     gitIds?: string[];
+    connectionId?: string;
 }) => {
     return authorizedFetch<PruneSeatsResult>(
         pathToApiUrl("/license/prune-seats"),
@@ -199,6 +311,7 @@ export const pruneRemovedSeats = async (params: {
             body: JSON.stringify({
                 teamId: params.teamId,
                 gitIds: params.gitIds,
+                connectionId: params.connectionId,
             }),
         },
     );
@@ -211,6 +324,7 @@ export const getPlans = () =>
 
 export const assignOrDeassignUserLicense = async (params: {
     teamId: string;
+    connectionId?: string;
     user: {
         gitId: string;
         gitTool: string;
@@ -230,6 +344,7 @@ export const assignOrDeassignUserLicense = async (params: {
             method: "POST",
             body: JSON.stringify({
                 teamId: params.teamId,
+                connectionId: params.connectionId,
                 users: [params.user],
                 editedBy: params.currentUser,
                 userName: params.userName,
@@ -247,6 +362,7 @@ export const assignOrDeassignUserLicense = async (params: {
         body: JSON.stringify({
             organizationId,
             teamId: params.teamId,
+            connectionId: params.connectionId,
             users: [params.user],
             editedBy: params.currentUser,
             userName: params.userName,
@@ -256,6 +372,7 @@ export const assignOrDeassignUserLicense = async (params: {
 
 export const validateOrganizationLicense = async (params: {
     teamId: string;
+    connectionId?: string;
 }): Promise<OrganizationLicense> => {
     if (isSelfHosted) {
         // Check if there's a self-hosted license key activated
@@ -291,7 +408,11 @@ export const validateOrganizationLicense = async (params: {
     const organizationId = await getOrganizationId();
     return billingFetch<OrganizationLicense>(`validate-org-license`, {
         method: "GET",
-        params: { organizationId, teamId: params.teamId },
+        params: {
+            organizationId,
+            teamId: params.teamId,
+            connectionId: params.connectionId,
+        },
     });
 };
 
@@ -402,6 +523,7 @@ export const updateCreditAutoTopUp = async (params: {
     enabled: boolean;
     thresholdUsd?: number;
     amountUsd?: number;
+    monthlyLimitUsd?: number | null;
 }): Promise<CreditAutoTopUp> => {
     const organizationId = await getOrganizationId();
     return billingRequest<CreditAutoTopUp>(`credits/auto-topup`, {

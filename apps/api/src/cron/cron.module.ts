@@ -1,5 +1,6 @@
 import { AutomationModule } from '@libs/automation/modules/automation.module';
 import { CodeReviewConfigurationModule } from '@libs/code-review/modules/code-review-configuration.module';
+import { CodeReviewPipelineModule } from '@libs/code-review/pipeline/code-review-pipeline.module';
 import { CodebaseModule } from '@libs/code-review/modules/codebase.module';
 import { PullRequestsModule } from '@libs/code-review/modules/pull-requests.module';
 import { PullRequestMessagesModule } from '@libs/code-review/modules/pullRequestMessages.module';
@@ -33,6 +34,9 @@ import { PruneLicenseSeatsCronProvider } from './pruneLicenseSeats.cron';
 import { SpendLimitAlertCronProvider } from './spendLimitAlert.cron';
 import { SSOTestSessionCleanupCronProvider } from './ssoTestSessionCleanup.cron';
 import { StaleReviewWatchdogCronProvider } from './staleReviewWatchdog.cron';
+import { SyncAllRepositoriesCronProvider } from './syncAllRepositories.cron';
+import { DeepScanSchedulesCronProvider } from './deepScanSchedules.cron';
+import { SecurityScanModule } from '@libs/security-scan/security-scan.module';
 import { SSOModule } from '@libs/ee/sso/sso.module';
 import { PlatformDataModule } from '@libs/platformData/platformData.module';
 import { ConditionalApprovalAccessService } from '@libs/code-review/infrastructure/approval/conditional-approval-access.service';
@@ -40,9 +44,12 @@ import { CONDITIONAL_APPROVAL_ACCESS_SERVICE_TOKEN } from '@libs/code-review/dom
 import { FeatureGateModule } from '@libs/feature-gate';
 import { LicenseModule } from '@libs/ee/license/license.module';
 import { OrganizationModule } from '@libs/organization/modules/organization.module';
+import { OrganizationParametersModule } from '@libs/organization/modules/organizationParameters.module';
 
 @Module({
     imports: [
+        forwardRef(() => CodeReviewPipelineModule),
+        OrganizationParametersModule,
         ScheduleModule.forRoot(),
         AutomationModule,
         ParametersModule,
@@ -65,6 +72,7 @@ import { OrganizationModule } from '@libs/organization/modules/organization.modu
         FeatureGateModule,
         forwardRef(() => LicenseModule),
         forwardRef(() => OrganizationModule),
+        forwardRef(() => SecurityScanModule),
     ],
     providers: [
         {
@@ -73,6 +81,7 @@ import { OrganizationModule } from '@libs/organization/modules/organization.modu
         },
         CheckIfPRCanBeApprovedCronProvider,
         ClassifyOrphanedSessionsCronProvider,
+        DeepScanSchedulesCronProvider,
         CodeReviewFeedbackCronProvider,
         KodyLearningCronProvider,
         PruneLicenseSeatsCronProvider,
@@ -80,6 +89,7 @@ import { OrganizationModule } from '@libs/organization/modules/organization.modu
         SpendLimitAlertCronProvider,
         KodusCreditsSweepCronProvider,
         StaleReviewWatchdogCronProvider,
+        SyncAllRepositoriesCronProvider,
         DistributedLockService,
         // Checks adapters for the stale review watchdog (same registration
         // pattern as code-review-pipeline.module — the factory is not

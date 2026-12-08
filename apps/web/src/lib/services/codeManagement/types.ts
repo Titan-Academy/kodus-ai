@@ -62,12 +62,24 @@ export const CODE_MANAGEMENT_API_PATHS = {
     GET_WEBHOOK_CREATION_FAILURES: pathToApiUrl(
         "/code-management/hook-failures",
     ),
+
+    CONNECTION: (connectionId: string) =>
+        pathToApiUrl(`/integration/connections/${connectionId}`),
+    CONNECTION_ACCESS: (connectionId: string) =>
+        pathToApiUrl(`/integration/connections/${connectionId}/access`),
+
+    REPOSITORY_SELECTION: pathToApiUrl("/code-management/repository-selection"),
+    REPOSITORY_SELECTION_PREVIEW: pathToApiUrl(
+        "/code-management/repository-selection/preview",
+    ),
 } as const;
 
 export type RepositoryUploadResult = {
     success: number;
     failed: number;
     errors: string[];
+    /** The API's reasons for refusing a chunk; retrying cannot change them. */
+    refusals: string[];
 };
 
 export const AZURE_REPOS_API_PATHS = {} as const;

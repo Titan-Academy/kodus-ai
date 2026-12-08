@@ -4,6 +4,10 @@ import { DeepPartial } from 'typeorm';
 
 import { createLogger } from '@libs/core/log/logger';
 import {
+    migratedReviewLayer,
+    resolveReviewSettings,
+} from '@libs/code-review/domain/approval/migrate-review-settings';
+import {
     IParametersService,
     PARAMETERS_SERVICE_TOKEN,
 } from '@libs/organization/domain/parameters/contracts/parameters.service.contract';
@@ -44,6 +48,7 @@ import {
 import { PromptSourceType } from '@libs/ai-engine/domain/prompt/interfaces/promptExternalReference.interface';
 import { maskCodeReviewConfigSecrets } from '@libs/code-review/domain/custom-agents/cli-secrets';
 import { customAgentsRevisionsAtLevel } from '@libs/code-review/domain/custom-agents/revision';
+import { withoutRetiredSuggestionControl } from '@libs/common/utils/codeReview/retired-suggestion-control';
 
 type CodeReviewRepositoryEntry = NonNullable<
     IParameters<ParametersKey.CODE_REVIEW_CONFIG>['configValue']['repositories']
@@ -281,11 +286,13 @@ export class GetCodeReviewParameterUseCase {
         includeFileOverlay: boolean,
     ): Promise<FormattedGlobalCodeReviewConfig> {
         const defaultConfig = getDefaultKodusConfigFile();
-        const formattedDefaultConfig = this.formatDefaultConfig(defaultConfig);
+        const formattedDefaultConfig = this.formatDefaultConfig(
+            resolveReviewSettings(defaultConfig),
+        );
 
         let formattedGlobalConfig = this.formatLevel(
             formattedDefaultConfig,
-            configValue.configs,
+            migratedReviewLayer(defaultConfig, [], configValue.configs),
             FormattedConfigLevel.GLOBAL,
         );
 
@@ -318,7 +325,12 @@ export class GetCodeReviewParameterUseCase {
                     formattedGlobalConfig,
                     repo,
                     includeFileOverlay,
-                    { providerLimit, deadlineAt },
+                    {
+                        providerLimit,
+                        deadlineAt,
+                        rawGlobal: configValue.configs ?? {},
+                        defaults: defaultConfig,
+                    },
                 ),
             ),
         );
@@ -370,6 +382,10 @@ export class GetCodeReviewParameterUseCase {
         overlay: {
             providerLimit: ReturnType<typeof pLimit>;
             deadlineAt: number;
+            rawGlobal: object;
+            defaults: DeepPartial<
+                import('@libs/core/infrastructure/config/types/general/codeReview.type').CodeReviewConfig
+            >;
         },
     ): Promise<FormattedRepositoryCodeReviewConfig> {
         const repository = { id: repo.id, name: repo.name };
@@ -441,6 +457,7 @@ export class GetCodeReviewParameterUseCase {
             scope: { directoryPath?: string; directoryId?: string },
             overrideConfig: boolean,
             logMetadata: Record<string, unknown>,
+            parents: object[],
         ): Promise<{
             file?: KodusConfigFile;
             overlay: KodusConfigFileOverlay;
@@ -486,6 +503,8 @@ export class GetCodeReviewParameterUseCase {
                         ...scope,
                     }),
                 );
+                // Invalid inheritance is a failed overlay, not a missing repository.
+                if (file) migratedReviewLayer(overlay.defaults, parents, file);
 
                 // An empty result is NOT_FOUND, never LOADED. getKodusConfigFile
                 // returns undefined both for a repository that simply has no
@@ -526,17 +545,29 @@ export class GetCodeReviewParameterUseCase {
             }
         };
 
-        const repoFileResult = await readKodusConfigFile({}, repoOverride, {});
+        const repoFileResult = await readKodusConfigFile({}, repoOverride, {}, [
+            overlay.rawGlobal,
+            repo.configs ?? {},
+        ]);
+        const parentSources = [overlay.rawGlobal, repo.configs ?? {}];
 
         const formattedRepoConfig = this.formatLevel(
             formattedGlobalConfig,
-            repo.configs,
+            migratedReviewLayer(
+                overlay.defaults,
+                [overlay.rawGlobal],
+                repo.configs,
+            ),
             FormattedConfigLevel.REPOSITORY,
         );
 
         let formattedRepoFileConfig = this.formatLevel(
             formattedRepoConfig,
-            repoFileResult.file,
+            migratedReviewLayer(
+                overlay.defaults,
+                parentSources,
+                repoFileResult.file,
+            ),
             FormattedConfigLevel.REPOSITORY_FILE,
         );
 
@@ -564,17 +595,34 @@ export class GetCodeReviewParameterUseCase {
                         directoryId: dir.id,
                         directoryPath: dir.folders?.[0]?.path,
                     },
+                    [
+                        ...parentSources,
+                        repoFileResult.file ?? {},
+                        dir.configs ?? {},
+                    ],
                 );
 
                 const formattedDirConfig = this.formatLevel(
                     formattedRepoFileConfig,
-                    dir.configs,
+                    migratedReviewLayer(
+                        overlay.defaults,
+                        [...parentSources, repoFileResult.file ?? {}],
+                        dir.configs,
+                    ),
                     FormattedConfigLevel.DIRECTORY,
                 );
 
                 let formattedDirFileConfig = this.formatLevel(
                     formattedDirConfig,
-                    directoryFileResult.file,
+                    migratedReviewLayer(
+                        overlay.defaults,
+                        [
+                            ...parentSources,
+                            repoFileResult.file ?? {},
+                            dir.configs ?? {},
+                        ],
+                        directoryFileResult.file,
+                    ),
                     FormattedConfigLevel.DIRECTORY_FILE,
                 );
 
@@ -701,6 +749,7 @@ export class GetCodeReviewParameterUseCase {
         childDelta: DeepPartial<CodeReviewConfigWithoutLLMProvider> | undefined,
         childLevel: FormattedConfigLevel,
     ): FormattedCodeReviewConfig {
+        childDelta = withoutRetiredSuggestionControl(childDelta);
         if (!childDelta) {
             return formattedParent;
         }

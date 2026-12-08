@@ -5,12 +5,18 @@ import pLimit from 'p-limit';
 import { FileChange } from '@libs/core/infrastructure/config/types/general/codeReview.type';
 import { Commit } from '@libs/core/infrastructure/config/types/general/commit.type';
 import { OrganizationAndTeamData } from '@libs/core/infrastructure/config/types/general/organizationAndTeamData';
-import { IPullRequestManagerService } from '@libs/code-review/domain/contracts/PullRequestManagerService.contract';
+import {
+    ChangedFilesOptions,
+    ChangedFilesSource,
+    IPullRequestManagerService,
+    ReviewedBase,
+} from '@libs/code-review/domain/contracts/PullRequestManagerService.contract';
 import { CodeManagementService } from '@libs/platform/infrastructure/adapters/services/codeManagement.service';
 import { CacheService } from '@libs/core/cache/cache.service';
 import { isFileMatchingGlob } from '@libs/common/utils/glob-utils';
 import { PullRequestAuthor } from '@libs/platform/domain/platformIntegrations/types/codeManagement/pullRequests.type';
 import { RebaseInterdiffResult, rebaseInterdiff } from './rebase-interdiff';
+import { PullRequestChangesUnreadableError } from '@libs/code-review/domain/errors/pull-request-changes-unreadable.error';
 
 @Injectable()
 export class PullRequestHandlerService implements IPullRequestManagerService {
@@ -35,7 +41,7 @@ export class PullRequestHandlerService implements IPullRequestManagerService {
 
     async getPullRequestDetails(
         organizationAndTeamData: OrganizationAndTeamData,
-        repository: { name: string; id: any },
+        repository: { name: string; id: any; fullName?: string },
         prNumber: number,
     ): Promise<any> {
         try {
@@ -61,28 +67,32 @@ export class PullRequestHandlerService implements IPullRequestManagerService {
 
     async getChangedFiles(
         organizationAndTeamData: OrganizationAndTeamData,
-        repository: { name: string; id: any },
+        repository: { name: string; id: any; fullName?: string },
         pullRequest: any,
         ignorePaths?: string[],
         lastCommit?: string,
+        reviewedBase?: ReviewedBase,
+        options?: ChangedFilesOptions,
     ): Promise<FileChange[]> {
         try {
             let changedFiles: FileChange[];
 
             if (lastCommit) {
-                // Retrieve files changed since the last commit
-                changedFiles =
-                    await this.codeManagementService.getChangedFilesSinceLastCommit(
-                        {
-                            organizationAndTeamData,
-                            repository,
-                            prNumber: pullRequest?.number,
-                            lastCommit,
-                        },
-                    );
+                changedFiles = await this.getChangedFilesSinceLastCommit(
+                    organizationAndTeamData,
+                    repository,
+                    pullRequest,
+                    lastCommit,
+                    reviewedBase,
+                    options?.onDiffSource,
+                    // Removed files leave the list below; only a caller that
+                    // reads them asks for the ones the PR no longer lists.
+                    !!options?.onRemovedFiles,
+                );
             } else {
+                options?.onDiffSource?.('none');
                 // Retrieve all files changed in the pull request. Pass
-                // `headSha` so the GitHub adapter can memoize by (PR, SHA)
+                // `headSha` and `baseSha` so the adapter binds cached files to both refs
                 // — `getChangedFilesMetadata` will hit the same key in the
                 // same job, halving the GitHub fan-out.
                 changedFiles =
@@ -91,6 +101,9 @@ export class PullRequestHandlerService implements IPullRequestManagerService {
                         repository,
                         prNumber: pullRequest?.number,
                         headSha: pullRequest?.head?.sha,
+                        ...(pullRequest?.base?.sha
+                            ? { baseSha: pullRequest.base.sha }
+                            : {}),
                     });
             }
 
@@ -100,6 +113,11 @@ export class PullRequestHandlerService implements IPullRequestManagerService {
             // ref — wasting two GitHub requests for content we'll never
             // review. Real impact: ~10-20% of /contents calls on PRs with
             // file deletions.
+            options?.onRemovedFiles?.(
+                (changedFiles ?? [])
+                    .filter((file) => file.status === 'removed')
+                    .map((file) => file.filename),
+            );
             const filteredFiles = changedFiles?.filter((file) => {
                 if (file.status === 'removed') return false;
                 return !isFileMatchingGlob(file.filename, ignorePaths);
@@ -230,7 +248,7 @@ export class PullRequestHandlerService implements IPullRequestManagerService {
 
     async getNewCommitsSinceLastExecution(
         organizationAndTeamData: OrganizationAndTeamData,
-        repository: { name: string; id: any },
+        repository: { name: string; id: any; fullName?: string },
         pullRequest: any,
         lastCommit?: any,
     ): Promise<Commit[]> {
@@ -295,23 +313,22 @@ export class PullRequestHandlerService implements IPullRequestManagerService {
      */
     async getChangedFilesMetadata(
         organizationAndTeamData: OrganizationAndTeamData,
-        repository: { name: string; id: any },
+        repository: { name: string; id: any; fullName?: string },
         pullRequest: any,
         lastCommit?: string,
+        reviewedBase?: ReviewedBase,
     ): Promise<FileChange[]> {
         try {
             let changedFiles: FileChange[];
 
             if (lastCommit) {
-                changedFiles =
-                    await this.codeManagementService.getChangedFilesSinceLastCommit(
-                        {
-                            organizationAndTeamData,
-                            repository,
-                            prNumber: pullRequest?.number,
-                            lastCommit,
-                        },
-                    );
+                changedFiles = await this.getChangedFilesSinceLastCommit(
+                    organizationAndTeamData,
+                    repository,
+                    pullRequest,
+                    lastCommit,
+                    reviewedBase,
+                );
             } else {
                 changedFiles =
                     await this.codeManagementService.getFilesByPullRequestId({
@@ -320,9 +337,12 @@ export class PullRequestHandlerService implements IPullRequestManagerService {
                         prNumber: pullRequest?.number,
                         // Memoization key (see GithubService.getFilesByPullRequestId).
                         // The same call lands in `getChangedFiles` earlier in
-                        // the pipeline; same (PR, SHA) → cache hit, no extra
+                        // the pipeline; same (PR, head, base) → cache hit, no extra
                         // GitHub round-trip on this second hop.
                         headSha: pullRequest?.head?.sha,
+                        ...(pullRequest?.base?.sha
+                            ? { baseSha: pullRequest.base.sha }
+                            : {}),
                     });
             }
 
@@ -342,18 +362,144 @@ export class PullRequestHandlerService implements IPullRequestManagerService {
         }
     }
 
+    /**
+     * `null` from the provider means the diff since the last review could not
+     * be read in full (#2268), not that nothing changed: what is new is then
+     * read from the PR diff at the last reviewed commit, else the whole PR.
+     */
+    private async getChangedFilesSinceLastCommit(
+        organizationAndTeamData: OrganizationAndTeamData,
+        repository: {
+            name: string;
+            id: any;
+            fullName?: string;
+            project?: { id: any };
+        },
+        pullRequest: any,
+        lastCommit: string | Commit,
+        reviewedBase?: ReviewedBase,
+        onDiffSource?: (source: ChangedFilesSource) => void,
+        keepRemovedFiles = false,
+    ): Promise<FileChange[]> {
+        const lastCommitSha =
+            typeof lastCommit === 'string' ? lastCommit : lastCommit?.sha;
+        // Providers read `lastCommit.sha`.
+        const changedFiles =
+            await this.codeManagementService.getChangedFilesSinceLastCommit({
+                organizationAndTeamData,
+                repository,
+                prNumber: pullRequest?.number,
+                lastCommit:
+                    typeof lastCommit === 'string'
+                        ? { sha: lastCommit }
+                        : lastCommit,
+                ...(keepRemovedFiles ? { keepRemovedFiles } : {}),
+            });
+        if (changedFiles) {
+            onDiffSource?.('incremental');
+            return changedFiles;
+        }
+
+        // Without the base commit, the earlier diff would be read against the
+        // new base branch, as in ValidateNewCommitsStage.
+        const retargeted =
+            !reviewedBase?.sha &&
+            !!reviewedBase?.branch &&
+            reviewedBase.branch !== pullRequest?.base?.ref;
+        const interdiff =
+            lastCommitSha && !retargeted
+                ? await this.getRebaseInterdiff(
+                      organizationAndTeamData,
+                      repository,
+                      pullRequest,
+                      lastCommitSha,
+                      reviewedBase?.sha,
+                  )
+                : null;
+
+        // A file that lost a reviewed change comes back whole from the
+        // interdiff (#2319, #2872); the others keep only what is new.
+        const files = interdiff
+            ? interdiff.files
+            : await this.codeManagementService.getFilesByPullRequestId({
+                  organizationAndTeamData,
+                  repository,
+                  prNumber: pullRequest?.number,
+                  headSha: pullRequest?.head?.sha,
+                  ...(pullRequest?.base?.sha
+                      ? { baseSha: pullRequest.base.sha }
+                      : {}),
+              });
+        // Not `[]`: that would skip the review as a PR with nothing new.
+        // Readers answer an unreadable whole-PR list with `[]` too.
+        if (!files || (!interdiff && !files.length)) {
+            throw new PullRequestChangesUnreadableError(
+                pullRequest?.number,
+                lastCommitSha,
+            );
+        }
+
+        // A file read whole does not say what changed since the review, so
+        // the implementation check must not read the list as an interdiff.
+        const revertedFiles = interdiff?.revertedFiles ?? [];
+        onDiffSource?.(
+            interdiff && !revertedFiles.length ? 'interdiff' : 'full',
+        );
+
+        this.logger.warn({
+            message: `Diff of PR#${pullRequest?.number} since the last review was unreadable; reviewing ${interdiff ? 'its changes since then' : 'the whole PR'}`,
+            context: PullRequestHandlerService.name,
+            metadata: {
+                organizationId: organizationAndTeamData?.organizationId,
+                teamId: organizationAndTeamData?.teamId,
+                repositoryId: repository?.id,
+                prNumber: pullRequest?.number,
+                lastCommitSha,
+                headSha: pullRequest?.head?.sha,
+                ...(pullRequest?.base?.sha
+                    ? { baseSha: pullRequest.base.sha }
+                    : {}),
+                fallback: interdiff ? 'interdiff' : 'full',
+                previousDiffBase: interdiff?.previousDiffBase,
+                retargeted,
+                revertedFiles: revertedFiles.length,
+                revertedFileNames: revertedFiles.slice(0, 20),
+                files: files.length,
+                reason: 'incremental_diff_unavailable',
+            },
+        });
+
+        return files;
+    }
+
     async getRebaseInterdiff(
         organizationAndTeamData: OrganizationAndTeamData,
-        repository: { name: string; id: any; project?: { id: any } },
+        repository: {
+            name: string;
+            id: any;
+            fullName?: string;
+            project?: { id: any };
+        },
         pullRequest: any,
         previousHeadSha: string,
-    ): Promise<RebaseInterdiffResult | null> {
+        reviewedBaseSha?: string,
+    ): Promise<
+        | (RebaseInterdiffResult & {
+              currentFiles: FileChange[];
+              previousDiffBase: 'reviewed_sha' | 'base_branch';
+          })
+        | null
+    > {
+        // The base commit the review read the PR against, when stored: the
+        // base branch's tip moves when that branch is rewritten (a stacked
+        // PR's lower branch) and then reads its commits into the old diff.
         const previous =
             await this.codeManagementService.getPullRequestFilesAtCommit({
                 organizationAndTeamData,
                 repository,
                 prNumber: pullRequest?.number,
                 baseBranch: pullRequest?.base?.ref,
+                ...(reviewedBaseSha ? { baseSha: reviewedBaseSha } : {}),
                 headSha: previousHeadSha,
             });
         if (!previous) return null;
@@ -366,7 +512,11 @@ export class PullRequestHandlerService implements IPullRequestManagerService {
         // An empty current diff is a failed read, not a PR with nothing in it.
         if (!current.length) return null;
 
-        return rebaseInterdiff(current, previous);
+        return {
+            ...rebaseInterdiff(current, previous),
+            currentFiles: current,
+            previousDiffBase: reviewedBaseSha ? 'reviewed_sha' : 'base_branch',
+        };
     }
 
     /**
@@ -381,7 +531,7 @@ export class PullRequestHandlerService implements IPullRequestManagerService {
      */
     async enrichFilesWithContent(
         organizationAndTeamData: OrganizationAndTeamData,
-        repository: { name: string; id: any },
+        repository: { name: string; id: any; fullName?: string },
         pullRequest: any,
         files: FileChange[],
     ): Promise<FileChange[]> {

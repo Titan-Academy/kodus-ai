@@ -1,16 +1,24 @@
 import { createLogger } from '@libs/core/log/logger';
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import {
+    BadRequestException,
+    ConflictException,
+    HttpException,
+    Inject,
+    Injectable,
+} from '@nestjs/common';
 import { REQUEST } from '@nestjs/core';
 import { Request } from 'express';
 
 import { ActiveCodeManagementTeamAutomationsUseCase } from '@libs/automation/application/use-cases/teamAutomation/active-code-manegement-automations.use-case';
 import { ActiveCodeReviewAutomationUseCase } from '@libs/automation/application/use-cases/teamAutomation/active-code-review-automation.use-case';
-import {
-    IRepositoryService,
-    REPOSITORY_SERVICE_TOKEN,
-} from '@libs/code-review/domain/contracts/RepositoryService.contract';
-import { AstGraphStatus } from '@libs/code-review/infrastructure/adapters/repositories/schemas/repository.model';
+import { IntegrationCategory } from '@libs/core/domain/enums/integration-category.enum';
 import { IntegrationConfigKey } from '@libs/core/domain/enums/Integration-config-key.enum';
+import {
+    IIntegrationService,
+    INTEGRATION_SERVICE_TOKEN,
+} from '@libs/integrations/domain/integrations/contracts/integration.service.contracts';
+import { IntegrationEntity } from '@libs/integrations/domain/integrations/entities/integration.entity';
+import { connectionServerKey } from '@libs/integrations/domain/integrations/utils/connection-host';
 import {
     IIntegrationConfigService,
     INTEGRATION_CONFIG_SERVICE_TOKEN,
@@ -18,13 +26,6 @@ import {
 import { ParametersKey } from '@libs/core/domain/enums/parameters-key.enum';
 import { IUseCase } from '@libs/core/domain/interfaces/use-case.interface';
 import { STATUS } from '@libs/core/infrastructure/config/types/database/status.type';
-import {
-    IJobQueueService,
-    JOB_QUEUE_SERVICE_TOKEN,
-} from '@libs/core/workflow/domain/contracts/job-queue.service.contract';
-import { HandlerType } from '@libs/core/workflow/domain/enums/handler-type.enum';
-import { JobStatus } from '@libs/core/workflow/domain/enums/job-status.enum';
-import { WorkflowType } from '@libs/core/workflow/domain/enums/workflow-type.enum';
 import { CreateOrUpdateParametersUseCase } from '@libs/organization/application/use-cases/parameters/create-or-update-use-case';
 import {
     IParametersService,
@@ -35,17 +36,9 @@ import {
     TEAM_SERVICE_TOKEN,
 } from '@libs/organization/domain/team/contracts/team.service.contract';
 import { CodeManagementService } from '@libs/platform/infrastructure/adapters/services/codeManagement.service';
-import { BackfillHistoricalPRsUseCase } from '@libs/platformData/application/use-cases/pullRequests/backfill-historical-prs.use-case';
+import { RepositoryConnectionService } from '@libs/platform/application/services/repository-sync/repository-connection.service';
+import { RepositorySelectionConfig } from '@libs/platform/application/services/repository-sync/repository-sync.types';
 import { TelemetryService } from '@libs/telemetry/application/services/telemetry.service';
-
-// Orgs with a historical-PR backfill currently in flight. registerRepo
-// is fired on every onboarding save (and can be retried client-side), so
-// without this guard a double-save kicks off two concurrent backfills
-// that each fan out over the same repos and double the provider load —
-// exactly the burst that 429s Bitbucket. In-memory + per-process is
-// enough: the backfill always runs in the API process that handled the
-// HTTP request.
-const backfillInFlight = new Set<string>();
 
 @Injectable()
 export class CreateRepositoriesUseCase implements IUseCase {
@@ -53,24 +46,22 @@ export class CreateRepositoriesUseCase implements IUseCase {
     constructor(
         @Inject(TEAM_SERVICE_TOKEN)
         private readonly teamService: ITeamService,
-        @Inject(JOB_QUEUE_SERVICE_TOKEN)
-        private readonly jobQueueService: IJobQueueService,
         @Inject(PARAMETERS_SERVICE_TOKEN)
         private readonly parametersService: IParametersService,
         private readonly activeCodeManagementTeamAutomationsUseCase: ActiveCodeManagementTeamAutomationsUseCase,
         private readonly activeCodeReviewAutomationUseCase: ActiveCodeReviewAutomationUseCase,
         private readonly codeManagementService: CodeManagementService,
         private readonly createOrUpdateParametersUseCase: CreateOrUpdateParametersUseCase,
-        private readonly backfillHistoricalPRsUseCase: BackfillHistoricalPRsUseCase,
         @Inject(INTEGRATION_CONFIG_SERVICE_TOKEN)
         private readonly integrationConfigService: IIntegrationConfigService,
-        @Inject(REPOSITORY_SERVICE_TOKEN)
-        private readonly repositoryService: IRepositoryService,
+        private readonly repositoryConnectionService: RepositoryConnectionService,
         @Inject(REQUEST)
         private readonly request: Request & {
             user: { organization: { uuid: string }; uuid?: string };
         },
         private readonly telemetry: TelemetryService,
+        @Inject(INTEGRATION_SERVICE_TOKEN)
+        private readonly integrationService: IIntegrationService,
     ) {}
 
     public async execute(params: any) {
@@ -93,15 +84,40 @@ export class CreateRepositoriesUseCase implements IUseCase {
                 throw new BadRequestException('Organization ID is required.');
             }
 
+            const connection = await this.connectionToSave(
+                organizationId,
+                teamId,
+                params?.connectionId,
+            );
+            const connectionTeamData = {
+                organizationId,
+                teamId,
+                integrationId: connection.uuid,
+            };
+
             const previouslyPersistedRepoIds = new Set(
                 (
                     (await this.integrationConfigService.findIntegrationConfigFormatted<
                         Array<{ id: string | number }>
-                    >(IntegrationConfigKey.REPOSITORIES, {
-                        organizationId,
-                        teamId,
-                    })) ?? []
+                    >(IntegrationConfigKey.REPOSITORIES, connectionTeamData)) ??
+                    []
                 ).map((repo) => String(repo.id)),
+            );
+
+            await this.assertNoRemovalInAllMode(
+                connectionTeamData,
+                params,
+                previouslyPersistedRepoIds,
+            );
+
+            await this.assertNotListedElsewhere(
+                connection,
+                connectionTeamData,
+                (params.repositories ?? [])
+                    .map((repo: { id: string | number }) => String(repo.id))
+                    .filter(
+                        (id: string) => !previouslyPersistedRepoIds.has(id),
+                    ),
             );
 
             await this.codeManagementService.createOrUpdateIntegrationConfig({
@@ -112,10 +128,7 @@ export class CreateRepositoriesUseCase implements IUseCase {
                 // a chunked save from an authoritative one. Absent means
                 // authoritative, which is what every other caller sends.
                 deferWebhooks: params.deferWebhooks,
-                organizationAndTeamData: {
-                    teamId: teamId,
-                    organizationId: organizationId,
-                },
+                organizationAndTeamData: connectionTeamData,
             });
 
             // One event per save, beside the per-repo `repository_connected`
@@ -173,7 +186,6 @@ export class CreateRepositoriesUseCase implements IUseCase {
                 (r: any) => !previouslyPersistedRepoIds.has(String(r.id)),
             );
 
-            const backfillKey = `${organizationId}:${teamId}`;
             if (repositories.length > 0) {
                 if (reposToBackfill.length === 0) {
                     this.logger.log({
@@ -186,54 +198,18 @@ export class CreateRepositoriesUseCase implements IUseCase {
                             totalRepositories: repositories.length,
                         },
                     });
-                } else if (!backfillInFlight.has(backfillKey)) {
-                    // Single-flight: registerRepo fires on every onboarding
-                    // save (and can be retried client-side); without this a
-                    // double-save kicks off two concurrent backfills that each
-                    // fan out over the same repos and double the provider
-                    // load — the burst that 429s Bitbucket.
-                    backfillInFlight.add(backfillKey);
-                    setImmediate(() => {
-                        this.backfillHistoricalPRsUseCase
-                            .execute({
-                                organizationAndTeamData: {
-                                    organizationId,
-                                    teamId,
-                                },
-                                repositories: reposToBackfill.map((r: any) => ({
-                                    id: String(r.id),
-                                    name: r.name,
-                                    fullName:
-                                        r.fullName ||
-                                        r.full_name ||
-                                        `${r.organizationName || ''}/${r.name}`,
-                                    url: r.http_url || '',
-                                })),
-                            })
-                            .catch((error) => {
-                                this.logger.error({
-                                    message: `Error during automatic PR backfill: ${error?.message || String(error)}`,
-                                    context: CreateRepositoriesUseCase.name,
-                                });
-                            })
-                            .finally(() =>
-                                backfillInFlight.delete(backfillKey),
-                            );
-                    });
                 } else {
-                    this.logger.log({
-                        message:
-                            'Skipping PR backfill — one is already in flight for this org/team',
-                        context: CreateRepositoriesUseCase.name,
-                        metadata: { organizationId, teamId },
-                    });
+                    this.repositoryConnectionService.startHistoricalBackfill(
+                        connectionTeamData,
+                        reposToBackfill,
+                    );
                 }
 
                 setImmediate(() => {
-                    this.enqueueAstGraphBuilds(repositories, {
-                        organizationId,
-                        teamId,
-                    }).catch((error) => {
+                    this.enqueueAstGraphBuilds(
+                        repositories,
+                        connectionTeamData,
+                    ).catch((error) => {
                         this.logger.error({
                             message: `Error enqueuing AST graph builds: ${error?.message || String(error)}`,
                             context: CreateRepositoriesUseCase.name,
@@ -246,7 +222,136 @@ export class CreateRepositoriesUseCase implements IUseCase {
                 status: true,
             };
         } catch (error) {
+            if (error instanceof HttpException) {
+                throw error;
+            }
             throw new BadRequestException(error);
+        }
+    }
+
+    /**
+     * The Git connection a selection is saved on: the one named, or the
+     * workspace's only one. A workspace with several has to name it.
+     */
+    private async connectionToSave(
+        organizationId: string,
+        teamId: string,
+        connectionId?: string,
+    ): Promise<IntegrationEntity> {
+        if (connectionId) {
+            const named = await this.integrationService.findOne({
+                uuid: connectionId,
+                organization: { uuid: organizationId },
+                team: { uuid: teamId },
+                integrationCategory: IntegrationCategory.CODE_MANAGEMENT,
+                status: true,
+            });
+            if (!named) {
+                throw new BadRequestException(
+                    'This Git connection is not in the workspace.',
+                );
+            }
+            return named;
+        }
+
+        const resolved =
+            await this.integrationService.resolveCodeManagementConnection({
+                organizationId,
+                teamId,
+            });
+        if (!resolved.integration) {
+            throw new BadRequestException(
+                resolved.ambiguous
+                    ? 'This workspace has several Git connections: choose the one the repositories belong to.'
+                    : 'This workspace has no Git connection.',
+            );
+        }
+        return resolved.integration;
+    }
+
+    /**
+     * A repository is reviewed by one connection in the organization: a
+     * newly added one may not already be listed by another connection on the
+     * same server. The other connection is named only when it is in the
+     * caller's workspace.
+     */
+    private async assertNotListedElsewhere(
+        connection: IntegrationEntity,
+        organizationAndTeamData: {
+            organizationId: string;
+            teamId: string;
+            integrationId: string;
+        },
+        addedIds: string[],
+    ): Promise<void> {
+        if (!addedIds.length) return;
+
+        const [connections, configs] = await Promise.all([
+            this.integrationService.find({
+                organization: { uuid: organizationAndTeamData.organizationId },
+                integrationCategory: IntegrationCategory.CODE_MANAGEMENT,
+                status: true,
+            }),
+            this.integrationConfigService.findByOrganizationAndConfigKey(
+                organizationAndTeamData.organizationId,
+                IntegrationConfigKey.REPOSITORIES,
+            ),
+        ]);
+
+        const connectionById = new Map(
+            (connections ?? []).map((c) => [c.uuid, c]),
+        );
+        const serverOf = new Map(
+            (connections ?? []).map((c) => [
+                c.uuid,
+                connectionServerKey(c.platform, c.authIntegration?.authDetails),
+            ]),
+        );
+        const server = connectionServerKey(
+            connection.platform,
+            connection.authIntegration?.authDetails,
+        );
+        const added = new Set(addedIds);
+
+        for (const config of configs ?? []) {
+            const otherId = config?.integration?.uuid;
+            if (
+                !otherId ||
+                otherId === connection.uuid ||
+                serverOf.get(otherId) !== server
+            ) {
+                continue;
+            }
+            const clash = (
+                Array.isArray(config.configValue) ? config.configValue : []
+            ).filter((repo: { id: string | number }) =>
+                added.has(String(repo?.id)),
+            );
+            if (!clash.length) continue;
+
+            const other = connectionById.get(otherId);
+            const sameWorkspace =
+                (config as { team?: { uuid?: string } })?.team?.uuid ===
+                organizationAndTeamData.teamId;
+
+            this.logger.warn({
+                message: 'Rejected repositories listed by another connection',
+                context: CreateRepositoriesUseCase.name,
+                metadata: {
+                    ...organizationAndTeamData,
+                    otherIntegrationId: otherId,
+                    sameWorkspace,
+                    repositoryIds: clash.map((repo: { id: string }) =>
+                        String(repo.id),
+                    ),
+                },
+            });
+
+            throw new ConflictException(
+                sameWorkspace
+                    ? `Some repositories are already selected on the Git connection "${other?.name || other?.platform}".`
+                    : 'Some repositories are already selected on a Git connection in another workspace.',
+            );
         }
     }
 
@@ -264,6 +369,55 @@ export class CreateRepositoriesUseCase implements IUseCase {
                     finishOnboard: true,
                 },
                 { organizationId, teamId },
+            );
+        }
+    }
+
+    /**
+     * In "review all repositories" mode the sync adds every repository back,
+     * so a save that drops one would silently undo itself. Turning automated
+     * review off for the repository is the way to exclude it.
+     */
+    private async assertNoRemovalInAllMode(
+        organizationAndTeamData: { organizationId: string; teamId: string },
+        params: {
+            type?: string;
+            repositories?: Array<{ id: string | number }>;
+        },
+        previouslyPersistedRepoIds: Set<string>,
+    ): Promise<void> {
+        // A chunked save opens with a partial `replace`, so it counts too: in
+        // this mode the selection only grows.
+        if (params.type === 'append') {
+            return;
+        }
+
+        const selection =
+            await this.integrationConfigService.findIntegrationConfigFormatted<RepositorySelectionConfig>(
+                IntegrationConfigKey.REPOSITORY_SELECTION,
+                organizationAndTeamData,
+            );
+
+        if (selection?.mode !== 'all') {
+            return;
+        }
+
+        const nextIds = new Set(
+            (params.repositories ?? []).map((repo) => String(repo.id)),
+        );
+        const removed = [...previouslyPersistedRepoIds].filter(
+            (id) => !nextIds.has(id),
+        );
+
+        if (removed.length) {
+            this.logger.warn({
+                message:
+                    'Rejected a repository removal while the team reviews all repositories',
+                context: CreateRepositoriesUseCase.name,
+                metadata: { ...organizationAndTeamData, removed },
+            });
+            throw new BadRequestException(
+                'This team reviews every repository automatically, so repositories cannot be removed. Turn off automated review for the repository instead.',
             );
         }
     }
@@ -288,77 +442,30 @@ export class CreateRepositoriesUseCase implements IUseCase {
             message: `[AST-GRAPH] Processing ${repositories.length} repos for AST graph build (platform=${platformType})`,
             context: CreateRepositoriesUseCase.name,
             metadata: {
-                repos: repositories.map((r: any) => ({
-                    id: r.id,
-                    name: r.name,
-                })),
+                repos: repositories.map((r) => ({ id: r.id, name: r.name })),
             },
         });
 
-        for (const repo of repositories) {
+        const registered =
+            await this.repositoryConnectionService.registerRepositoryRecords({
+                organizationAndTeamData: orgTeam,
+                platform: platformType,
+                repositories,
+                actorUserId: this.request?.user?.uuid,
+            });
+
+        for (const { repository, record } of registered) {
             try {
-                const nameAlreadyHasNamespace = (repo.name || '').includes('/');
-                const fullName =
-                    repo.fullName ||
-                    repo.full_name ||
-                    (nameAlreadyHasNamespace
-                        ? repo.name
-                        : `${repo.organizationName || ''}/${repo.name}`);
-
-                const repoRecord = await this.repositoryService.findOrCreate({
-                    integrationConfigId: orgTeam.teamId,
-                    externalId: String(repo.id),
-                    name: repo.name,
-                    fullName,
-                    platform: platformType,
-                    defaultBranch: repo.default_branch,
+                await this.repositoryConnectionService.enqueueAstBuild({
+                    organizationAndTeamData: orgTeam,
+                    record,
+                    cloneUrl: repository.http_url,
                 });
-
-                void this.telemetry.repositoryConnected({
-                    repositoryId: repoRecord.externalId,
-                    name: repoRecord.name,
-                    fullName: repoRecord.fullName,
-                    platform: repoRecord.platform,
-                    organizationId: orgTeam.organizationId,
-                    agentReviewEnabled: true,
-                    actorUserId: this.request?.user?.uuid,
-                });
-
-                // Only enqueue if graph not already ready or building
-                if (
-                    repoRecord.astGraphStatus === AstGraphStatus.PENDING ||
-                    repoRecord.astGraphStatus === AstGraphStatus.FAILED
-                ) {
-                    await this.jobQueueService.enqueue({
-                        correlationId: orgTeam.teamId,
-                        workflowType: WorkflowType.AST_GRAPH_BUILD,
-                        handlerType: HandlerType.SIMPLE_FUNCTION,
-                        payload: {
-                            repositoryId: repoRecord.uuid,
-                            cloneUrl: repo.http_url || '',
-                            defaultBranch: repoRecord.defaultBranch,
-                            fullName: repoRecord.fullName,
-                            platform: repoRecord.platform,
-                            organizationAndTeamData: orgTeam,
-                        },
-                        organizationAndTeamData: orgTeam,
-                        status: JobStatus.PENDING,
-                        priority: 0,
-                        retryCount: 0,
-                        maxRetries: 3,
-                    });
-
-                    this.logger.log({
-                        message: `[AST-GRAPH] Enqueued full build for ${fullName}`,
-                        context: CreateRepositoriesUseCase.name,
-                    });
-                }
             } catch (error) {
                 this.logger.error({
-                    message: `[AST-GRAPH] Failed to enqueue build for repo ${repo.name}: ${error?.message || String(error)}`,
+                    message: `[AST-GRAPH] Failed to enqueue build for repo ${repository.name}: ${error?.message || String(error)}`,
                     context: CreateRepositoriesUseCase.name,
                 });
-                // Continue with other repos — don't let one failure block the rest
             }
         }
     }

@@ -58,21 +58,21 @@ describe('systemCacheControl — registry-driven, protocol-aware', () => {
     });
 
     // Only the Anthropic-family deployments get a marker — the Gemini/Nova/Llama
-    // models on these same providers cache implicitly. Bedrock's Converse adapter
-    // ignores the anthropic marker, so it gets its own cachePoint shape.
-    it('emits a cachePoint for Claude- and OpenAI-on-Bedrock, not for Nova', () => {
+    // models on those same providers cache implicitly. Bedrock's adapter reads
+    // `bedrock.cachePoint`, not the anthropic marker.
+    it('emits a Bedrock cachePoint for Claude- and OpenAI-on-Bedrock, not for Nova', () => {
         expect(
             systemCacheControl({
                 provider: 'amazon_bedrock',
                 model: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
             }),
-        ).toEqual({ amazonBedrock: { cachePoint: { type: 'default' } } });
+        ).toEqual({ bedrock: { cachePoint: { type: 'default' } } });
         expect(
             systemCacheControl({
                 provider: 'amazon_bedrock',
                 model: 'global.openai.gpt-6.2-sol',
             }),
-        ).toEqual({ amazonBedrock: { cachePoint: { type: 'default' } } });
+        ).toEqual({ bedrock: { cachePoint: { type: 'default' } } });
         expect(
             systemCacheControl({
                 provider: 'amazon_bedrock',

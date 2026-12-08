@@ -3,11 +3,16 @@ import {
     getActiveTraceId,
     propagateAttributes,
     startActiveObservation,
+    type LangfuseSpan,
+    type LangfuseSpanAttributes,
 } from '@langfuse/tracing';
 import { LangfuseVercelAiSdkIntegration } from '@langfuse/vercel-ai-sdk';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import type { AttributeValue } from '@opentelemetry/api';
 import { registerTelemetry, type TelemetryOptions } from 'ai';
+import { createLogger } from '@libs/core/log/logger';
+
+const langfuseLogger = createLogger('Langfuse');
 
 let spanProcessor: LangfuseSpanProcessor | null = null;
 let ownTracerProvider: NodeTracerProvider | null = null;
@@ -40,24 +45,9 @@ function installBeforeExitFlush(): void {
     });
 }
 
-/**
- * Build (and cache) the `LangfuseSpanProcessor` without registering it on a
- * TracerProvider. The processor must be wired into the global provider by
- * the caller — either via `Sentry.init({ openTelemetrySpanProcessors })`
- * when Sentry's OTel setup runs, or via `registerLangfuseStandalone()`
- * when it doesn't.
- *
- * Why split create from register: `@opentelemetry/sdk-trace-base@2.x`
- * removed `addSpanProcessor` from `BasicTracerProvider`, so processors can
- * only be passed via constructor `spanProcessors`. And once Sentry calls
- * `trace.setGlobalTracerProvider(...)`, the OTel ProxyTracerProvider
- * silently ignores any later `register()` — meaning a NodeTracerProvider
- * spun up after Sentry never receives spans. This function defers that
- * choice to the caller, where the order is known.
- *
- * Returns `null` when tracing is disabled (env vars unset). Idempotent.
- */
-export function createLangfuseSpanProcessor(): LangfuseSpanProcessor | null {
+/** The cached `LangfuseSpanProcessor`, or `null` when tracing is disabled
+ *  (env vars unset). Only `registerLangfuseStandalone()` registers it. */
+function createLangfuseSpanProcessor(): LangfuseSpanProcessor | null {
     if (spanProcessor) return spanProcessor;
     if (!shouldTrace()) return null;
 
@@ -74,12 +64,11 @@ export function createLangfuseSpanProcessor(): LangfuseSpanProcessor | null {
 
 /**
  * Register the Langfuse span processor on a dedicated `NodeTracerProvider`
- * and install it as the global provider. Use only when Sentry's OTel setup
- * did NOT run (no DSN configured) — otherwise the second
- * `trace.setGlobalTracerProvider` call is silently rejected by the OTel
- * ProxyTracerProvider and spans never reach Langfuse. When Sentry runs,
- * pass the processor to `Sentry.init({ openTelemetrySpanProcessors })`
- * instead so Sentry's own provider fans spans out to both.
+ * and install it as the global provider. Must be the first provider to
+ * register: a second `trace.setGlobalTracerProvider` is silently rejected by
+ * the OTel ProxyTracerProvider and spans never reach Langfuse. Sentry's init
+ * (`setupSentry`) leaves the global provider alone, so calling this after it
+ * is safe; `langfuse-export.wiring.spec.ts` pins that.
  *
  * Idempotent.
  */
@@ -100,7 +89,7 @@ export function registerLangfuseStandalone(): void {
  * without this, `telemetry` / `experimental_telemetry` on generateText never
  * emit OTEL spans — only manual `@langfuse/tracing` observations show up.
  *
- * Call after `registerLangfuseStandalone()` (or Sentry OTel wiring) so the
+ * Call after `registerLangfuseStandalone()` so the
  * global TracerProvider already has the Langfuse span processor.
  * Idempotent; no-op when tracing is disabled.
  */
@@ -218,6 +207,8 @@ export function withLangfuseObservation<T>(
     /** Searchable in Langfuse (e.g. the correlationId a log line carries).
      *  Absent values are dropped; Langfuse keeps string values. */
     metadata?: Record<string, string | number | undefined>,
+    /** What of `fn`'s result the observation records as its output. */
+    output?: (result: T) => Record<string, unknown>,
 ): Promise<T> {
     if (!shouldTrace()) {
         return fn(undefined);
@@ -227,12 +218,38 @@ export function withLangfuseObservation<T>(
             .filter(([, v]) => v !== undefined && v !== '')
             .map(([k, v]) => [k, String(v)]),
     );
-    return startActiveObservation(name, (observation) => {
+    return startActiveObservation(name, async (observation) => {
         if (Object.keys(tags).length > 0) {
-            observation.update({ metadata: tags });
+            updateObservation(observation, name, () => ({ metadata: tags }));
         }
-        return fn(getActiveTraceId());
+        const result = await fn(getActiveTraceId());
+        if (output) {
+            updateObservation(observation, name, () => ({
+                output: output(result),
+            }));
+        }
+        return result;
     });
+}
+
+/**
+ * Observability never breaks the call it observes: an update that fails,
+ * building its attributes included, is logged.
+ */
+function updateObservation(
+    observation: LangfuseSpan,
+    name: string,
+    attributes: () => LangfuseSpanAttributes,
+): void {
+    try {
+        observation.update(attributes());
+    } catch (error) {
+        langfuseLogger.warn({
+            message: `Langfuse observation update failed for ${name}; the call runs without it`,
+            error,
+            context: 'Langfuse',
+        });
+    }
 }
 
 export interface LangfuseTelemetryMetadata {
@@ -265,7 +282,8 @@ export function buildLangfuseTelemetry(
     metadata?: LangfuseTelemetryMetadata,
 ): LangfuseTelemetryConfig {
     const attrs: Record<string, AttributeValue> = {};
-    if (metadata?.organizationId) attrs.organizationId = metadata.organizationId;
+    if (metadata?.organizationId)
+        attrs.organizationId = metadata.organizationId;
     if (metadata?.teamId) attrs.teamId = metadata.teamId;
     if (metadata?.pullRequestId !== undefined)
         attrs.pullRequestId = metadata.pullRequestId;

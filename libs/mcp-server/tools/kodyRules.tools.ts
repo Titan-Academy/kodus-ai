@@ -14,6 +14,8 @@ import {
     IKodyRulesService,
     KODY_RULES_SERVICE_TOKEN,
 } from '@libs/kodyRules/domain/contracts/kodyRules.service.contract';
+import { DETECTOR_INPUT_FIELDS } from '@libs/kodyRules/domain/contracts/kody-rule-detector-compiler.contract';
+import { CreateOrUpdateKodyRulesUseCase } from '@libs/kodyRules/application/use-cases/create-or-update.use-case';
 import { DeleteRuleInOrganizationByIdKodyRulesUseCase } from '@libs/kodyRules/application/use-cases/delete-rule-in-organization-by-id.use-case';
 import {
     FindMemoriesResult,
@@ -27,64 +29,48 @@ import {
 } from '@libs/kodyRules/domain/interfaces/kodyRules.interface';
 import { buildKodyRuleCentralizedMutationRequest } from '@libs/centralized-config/utils/kody-rules-centralized-pr.builder';
 import { buildKodyRuleAppLink } from '@libs/ee/kodyRules/utils/build-rule-link';
-import { BaseResponse, McpToolDefinition } from '../types/mcp-tool.interface';
+import {
+    BaseResponse,
+    McpToolDefinition,
+    PROACTIVE_HINT_META_KEY,
+} from '../types/mcp-tool.interface';
 import { wrapToolHandler } from '../utils/mcp-protocol.utils';
 
+/**
+ * The fields an MCP-created rule sets, every one of them explicitly. Picked
+ * rather than omitted: the stored rule keeps growing fields the compiler and
+ * sync derive (detector, summary, atoms...), which a caller never sets.
+ */
 type KodyRuleInput = Required<
-    Omit<
+    Pick<
         IKodyRule,
-        | 'uuid'
-        | 'createdAt'
-        | 'updatedAt'
-        | 'label'
-        | 'extendedContext'
-        | 'reason'
-        | 'severity'
-        | 'centralizedConfig'
-        | 'sourcePath'
-        | 'sourceAnchor'
-        | 'contextReferenceId'
-        | 'externalReferences'
-        | 'syncErrors'
-        | 'referenceProcessingStatus'
-        | 'lastReferenceProcessedAt'
-        | 'ruleHash'
-        | 'requestType'
-        | 'targetRuleUuid'
-        | 'resolvedAt'
-        | 'resolvedBy'
-        // MCP-created rules never come from the IDE-sync flow, so
-        // the `@kody-sync` pin doesn't apply.
-        | 'pinnedSync'
+        | 'title'
+        | 'type'
+        | 'rule'
+        | 'scope'
+        | 'examples'
+        | 'origin'
+        | 'status'
+        | 'repositoryId'
+        | 'path'
+        | 'directoryId'
+        | 'inheritance'
     >
 > & {
     severity: KodyRuleSeverity;
 };
 
 type KodyRuleMemoryInput = Required<
-    Omit<
+    Pick<
         IKodyRuleMemory,
-        | 'uuid'
-        | 'createdAt'
-        | 'updatedAt'
-        | 'label'
-        | 'extendedContext'
-        | 'reason'
-        | 'severity'
-        | 'centralizedConfig'
-        | 'sourcePath'
-        | 'sourceAnchor'
-        | 'contextReferenceId'
-        | 'externalReferences'
-        | 'syncErrors'
-        | 'referenceProcessingStatus'
-        | 'lastReferenceProcessedAt'
-        | 'ruleHash'
-        | 'requestType'
-        | 'targetRuleUuid'
-        | 'resolvedAt'
-        | 'resolvedBy'
-        | 'pinnedSync'
+        | 'title'
+        | 'type'
+        | 'rule'
+        | 'origin'
+        | 'status'
+        | 'repositoryId'
+        | 'directoryId'
+        | 'path'
     >
 >;
 
@@ -175,6 +161,7 @@ export class KodyRulesTools {
         private readonly kodyRulesService: IKodyRulesService,
         private readonly centralizedConfigPrService: CentralizedConfigPrService,
         private readonly deleteRuleInOrganizationByIdKodyRulesUseCase: DeleteRuleInOrganizationByIdKodyRulesUseCase,
+        private readonly createOrUpdateKodyRulesUseCase: CreateOrUpdateKodyRulesUseCase,
     ) {}
 
     getKodyRules(): McpToolDefinition {
@@ -457,7 +444,9 @@ export class KodyRulesTools {
             annotations: {
                 readOnlyHint: false,
                 destructiveHint: false,
-                proactiveHint:
+            },
+            _meta: {
+                [PROACTIVE_HINT_META_KEY]:
                     'the developer states a standard the team wants enforced from now on, or repeats the same explanation across threads',
             },
             description:
@@ -708,7 +697,9 @@ export class KodyRulesTools {
             annotations: {
                 readOnlyHint: false,
                 destructiveHint: false,
-                proactiveHint:
+            },
+            _meta: {
+                [PROACTIVE_HINT_META_KEY]:
                     'the developer says an existing rule is wrong, outdated or too broad — narrow its scope or lower its severity (look the rule up first)',
             },
             description:
@@ -847,9 +838,30 @@ export class KodyRulesTools {
                     const result =
                         await this.kodyRulesService.updateRuleWithLogging(
                             organizationAndTeamData,
-                            mergedRule,
+                            {
+                                ...kodyRule,
+                                ...(!existingRule.repositoryId && {
+                                    repositoryId: mergedRule.repositoryId,
+                                }),
+                                ...(!existingRule.status && {
+                                    status: mergedRule.status,
+                                }),
+                            },
                             userInfo,
                         );
+
+                    if (
+                        result?.uuid &&
+                        DETECTOR_INPUT_FIELDS.some(
+                            (field) => kodyRule[field] !== undefined,
+                        )
+                    ) {
+                        void this.createOrUpdateKodyRulesUseCase.scheduleDetectorCompile(
+                            organizationAndTeamData.organizationId,
+                            result.uuid,
+                            organizationAndTeamData.teamId,
+                        );
+                    }
 
                     const link = buildKodyRuleAppLink({
                         repositoryId: result?.repositoryId,
@@ -998,8 +1010,10 @@ export class KodyRulesTools {
             annotations: {
                 readOnlyHint: false,
                 destructiveHint: false,
-                proactiveHint:
-                    'the developer explains a team convention, or why a finding is a false positive — record it so future reviews stop repeating it',
+            },
+            _meta: {
+                [PROACTIVE_HINT_META_KEY]:
+                    'the developer explains, in their own words, a team convention or why a finding is a false positive — record it so future reviews stop repeating it. Not when they accept the finding and fix it',
             },
             description:
                 'Capture a memory, preference, or coding rule derived from context to influence future interactions or code generation. Invoke this tool whenever the user demonstrates an explicit or implicit intent to save a memory, establish a convention, or note a preference. Focus on capturing the user intent rather than strictly evaluating it as a permanent architectural rule. After execution, ALWAYS inform the user of: (1) final decision/action (created or updated), (2) whether approval is required in UI, and (3) the provided link to navigate in UI. If status is pending, use the returned general memories page link (without ruleId/teamId); do not claim direct memory details link will work. AVOID: Transient task instructions ("Fix this now"), debugging chatter ("I see an error"), questions ("What is the deadline?"), or vague statements without clear actionable information. If centralized config is enabled the memory rule will be published to a pull request pending to be approved.',
@@ -1165,11 +1179,18 @@ export class KodyRulesTools {
             }),
             execute: wrapToolHandler(
                 async (args: InputType): Promise<FindMemoriesResponse> => {
+                    // A repository's search sees its own connection's
+                    // memories, not another connection's own global ones.
+                    const organizationAndTeamData =
+                        await this.centralizedConfigPrService.scopeToRepositoryConnection(
+                            {
+                                organizationId: args.organizationId,
+                                teamId: args.teamId,
+                            },
+                            args.repositoryId,
+                        );
                     const memories = await this.kodyRulesService.findMemories(
-                        {
-                            organizationId: args.organizationId,
-                            teamId: args.teamId,
-                        },
+                        organizationAndTeamData,
                         {
                             repositoryId: args.repositoryId,
                             directoryId: args.directoryId,

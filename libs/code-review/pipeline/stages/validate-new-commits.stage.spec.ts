@@ -1,4 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { PlatformType } from '@libs/core/domain/enums';
 import { ValidateNewCommitsStage } from './validate-new-commits.stage';
 import { AUTOMATION_EXECUTION_SERVICE_TOKEN } from '@libs/automation/domain/automationExecution/contracts/automation-execution.service';
 import { PULL_REQUEST_MANAGER_SERVICE_TOKEN } from '@libs/code-review/domain/contracts/PullRequestManagerService.contract';
@@ -109,6 +110,57 @@ describe('ValidateNewCommitsStage', () => {
         await expect(stage.execute(context)).rejects.toThrow('boom');
     });
 
+    it('carries the base branch of the last review in lastExecution', async () => {
+        mockAutomationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
+            {
+                dataExecution: {
+                    lastAnalyzedCommit: 'sha-1',
+                    reviewedBaseBranch: 'develop',
+                },
+            },
+        );
+        mockPullRequestManagerService.getNewCommitsSinceLastExecution.mockResolvedValue(
+            [{ sha: 'sha-1' }, { sha: 'sha-2', parents: [{ sha: 'sha-1' }] }],
+        );
+
+        const result = await stage.execute(context);
+
+        expect(result.lastExecution?.reviewedBaseBranch).toBe('develop');
+    });
+
+    it.each(['head-sha', 'different-head'])(
+        'marks a no-new-commit skip as reusable only for the same reviewed SHA (%s)',
+        async (lastSha) => {
+            mockAutomationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
+                { dataExecution: { lastAnalyzedCommit: lastSha } },
+            );
+            mockPullRequestManagerService.getNewCommitsSinceLastExecution.mockResolvedValue(
+                [{ sha: lastSha }],
+            );
+            const result = await stage.execute(context);
+            expect(result.statusInfo.status).toBe(AutomationStatus.SKIPPED);
+            expect(result.unchangedReviewedHead).toBe(lastSha === 'head-sha');
+        },
+    );
+    it('carries the base commit of the last review in lastExecution (#2872)', async () => {
+        mockAutomationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
+            {
+                dataExecution: {
+                    lastAnalyzedCommit: 'sha-1',
+                    reviewedBaseBranch: 'develop',
+                    reviewedBaseSha: 'base-at-review',
+                },
+            },
+        );
+        mockPullRequestManagerService.getNewCommitsSinceLastExecution.mockResolvedValue(
+            [{ sha: 'sha-1' }, { sha: 'sha-2', parents: [{ sha: 'sha-1' }] }],
+        );
+
+        const result = await stage.execute(context);
+
+        expect(result.lastExecution?.reviewedBaseSha).toBe('base-at-review');
+    });
+
     it('should skip if no NEW commits are found (using PipelineReasons)', async () => {
         // Mock last execution exists
         mockAutomationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
@@ -155,47 +207,6 @@ describe('ValidateNewCommitsStage', () => {
         const result = await stage.execute(context);
 
         expect(result.statusInfo.status).toBe(AutomationStatus.SKIPPED);
-
-        // logic returns "Only Merge Commits" with no tech detail in my implementation of stage,
-        // OR it might have tech detail if I passed one.
-        // Let's check my implementation:
-        // message: StageMessageHelper.skippedWithReason(PipelineReasons.COMMITS.ONLY_MERGE),
-        // No second arg. So no tech detail in parens.
-        // But `StageMessageHelper` might append tech detail if I passed it to `skippedWithReason`.
-        // I didn't pass it.
-        // HOWEVER, the `ValidateNewCommitsStage.ts` logic at the top (lines 110+) does:
-        // draft.statusInfo.message = details?.technicalReason ? `${message} (${details.technicalReason})` : message;
-        // Wait!
-        // In lines 110+, `message` is retrieved from `details.message`.
-        // If I set `details.message` using `skippedWithReason`, it already contains the formatted string.
-        // Then lines 151-153 append `(${details.technicalReason})` AGAIN?
-
-        // Let's look at lines 151-153 in `ValidateNewCommitsStage.ts`:
-        // draft.statusInfo.message = details?.technicalReason ? `${message} (${details.technicalReason})` : message;
-
-        // In my implementation of `validateCommits`:
-        // details: {
-        //    message: StageMessageHelper.skippedWithReason(PipelineReasons.COMMITS.ONLY_MERGE),
-        //    technicalReason: 'All new commits identified as merge commits',
-        // }
-
-        // So `message` = "Only Merge Commits — Merge commits are skipped to avoid noise"
-        // Then `draft.statusInfo.message` becomes:
-        // "Only Merge Commits — Merge commits are skipped to avoid noise (All new commits identified as merge commits)"
-
-        // This seems redundant or double-wrapping if `skippedWithReason` was supposed to handle it.
-        // But `skippedWithReason` was called WITHOUT tech detail.
-        // So the "outer" wrapping adds the tech detail.
-        // Ideally I should remove the outer wrapping in `executeStage` and let `validateCommits` handle full formatting using `skippedWithReason(reason, techDetail)`.
-
-        // IF I do that, I need to update `executeStage` logic.
-        // Currently `executeStage` forces the append.
-
-        // Let's fix `executeStage` to NOT double-wrap if `message` already looks formatted? No, that's hacky.
-        // Better: Update `executeStage` to just use `details.message` if available.
-        // AND ensure `validateCommits` returns the FULLY formatted message in `details.message`.
-
-        // Let's check `executeStage` again.
 
         const expectedMessage = `${PipelineReasons.COMMITS.ONLY_MERGE.message}`;
         expect(result.statusInfo.message).toContain(expectedMessage);
@@ -253,6 +264,130 @@ describe('ValidateNewCommitsStage', () => {
 
         expect(result.statusInfo?.status).not.toBe(AutomationStatus.SKIPPED);
         expect(result.pipelineMetadata?.forceFullRerun).toBe(true);
+    });
+
+    it.each([
+        ['heavy', false, true],
+        ['balanced', true, true],
+        ['heavy', true, false],
+        ['balanced', false, false],
+    ] as const)(
+        'reviews the whole PR when --%s asks for another mode than the last review (last heavy: %s)',
+        async (requested, lastHeavy, full) => {
+            context.origin = 'command';
+            context.requestedReviewMode = requested;
+
+            mockAutomationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
+                {
+                    uuid: 'exec-1',
+                    dataExecution: {
+                        lastAnalyzedCommit: 'sha-1',
+                        heavy: lastHeavy,
+                    },
+                },
+            );
+            mockAutomationExecutionService.hasStageWithStatus.mockResolvedValue(
+                false,
+            );
+            mockPullRequestManagerService.getNewCommitsSinceLastExecution.mockResolvedValue(
+                [{ sha: 'sha-1' }],
+            );
+
+            const result = await stage.execute(context);
+
+            expect(!!result.pipelineMetadata?.forceFullRerun).toBe(full);
+        },
+    );
+
+    // #1721, QA MR !68: lastExecution is the last SUCCESS, so a partial
+    // review's status note was never edited and each later review posted one.
+    describe('status note of the previous review', () => {
+        const lookup = (partial: unknown) =>
+            mockAutomationExecutionService.findLatestExecutionByFilters.mockImplementation(
+                async (filters: any) =>
+                    Array.isArray(filters.status)
+                        ? partial
+                        : {
+                              uuid: 'exec-ok',
+                              dataExecution: {
+                                  lastAnalyzedCommit: 'sha-1',
+                                  commentId: 11,
+                                  noteId: 11,
+                              },
+                          },
+            );
+
+        beforeEach(() => {
+            mockAutomationExecutionService.hasStageWithStatus.mockResolvedValue(
+                false,
+            );
+            mockPullRequestManagerService.getNewCommitsSinceLastExecution.mockResolvedValue(
+                [{ sha: 'sha-1' }, { sha: 'sha-2' }],
+            );
+        });
+
+        it('carries the note of a later partial review on GitLab', async () => {
+            context.platformType = PlatformType.GITLAB;
+            lookup({
+                uuid: 'exec-partial',
+                status: AutomationStatus.PARTIAL_ERROR,
+                dataExecution: { commentId: 22, noteId: 22 },
+            });
+
+            const result = await stage.execute(context);
+
+            expect(result.previousStatusNote).toEqual({
+                commentId: 22,
+                noteId: 22,
+                threadId: undefined,
+            });
+            expect(result.lastExecution?.commentId).toBe(11);
+            expect(
+                mockAutomationExecutionService.findLatestExecutionByFilters,
+            ).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    status: [
+                        AutomationStatus.SUCCESS,
+                        AutomationStatus.PARTIAL_ERROR,
+                        AutomationStatus.ERROR,
+                    ],
+                    pullRequestNumber: 1,
+                    repositoryId: 'repo-1',
+                }),
+            );
+        });
+
+        it('leaves the note to lastExecution when the lookup fails', async () => {
+            context.platformType = PlatformType.GITLAB;
+            mockAutomationExecutionService.findLatestExecutionByFilters.mockImplementation(
+                async (filters: any) => {
+                    if (Array.isArray(filters.status)) throw new Error('db');
+                    return {
+                        uuid: 'exec-ok',
+                        dataExecution: { lastAnalyzedCommit: 'sha-1' },
+                    };
+                },
+            );
+
+            const result = await stage.execute(context);
+
+            expect(result.previousStatusNote).toBeUndefined();
+            expect(result.statusInfo?.status).not.toBe(
+                AutomationStatus.SKIPPED,
+            );
+        });
+
+        it('does not look it up outside GitLab', async () => {
+            context.platformType = PlatformType.GITHUB;
+            lookup({ dataExecution: { commentId: 22, noteId: 22 } });
+
+            const result = await stage.execute(context);
+
+            expect(result.previousStatusNote).toBeUndefined();
+            expect(
+                mockAutomationExecutionService.findLatestExecutionByFilters,
+            ).toHaveBeenCalledTimes(1);
+        });
     });
 
     describe('orphaned baseCommit detection (rebase / force-push)', () => {
@@ -407,13 +542,18 @@ describe('ValidateNewCommitsStage', () => {
                     [{ sha: 'NEW_HEAD_SHA', parents: [{ sha: 'BASE_SHA' }] }],
                 );
             };
-            const interdiff = (files: unknown[]) => ({
+            const interdiff = (
+                files: unknown[],
+                revertedFiles: string[] = [],
+            ) => ({
                 files,
                 unchangedFiles: ['src/same.ts'],
                 partialFiles: files.length ? ['src/edited.ts'] : [],
                 uncomparedFiles: files.length ? ['package-lock.json'] : [],
+                revertedFiles,
                 hunksKept: files.length,
                 hunksDropped: 3,
+                previousDiffBase: 'base_branch',
             });
 
             it('compares the PR diff at the orphaned commit with the current one', async () => {
@@ -428,6 +568,34 @@ describe('ValidateNewCommitsStage', () => {
                     context.repository,
                     context.pullRequest,
                     'OLD_ORPHAN_SHA',
+                    undefined,
+                );
+            });
+
+            it('reads the earlier diff against the base commit the last review saw (#2872)', async () => {
+                mockAutomationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
+                    {
+                        uuid: 'exec-prev',
+                        dataExecution: {
+                            lastAnalyzedCommit: { sha: 'OLD_ORPHAN_SHA' },
+                            reviewedBaseSha: 'BASE_AT_REVIEW',
+                        },
+                    },
+                );
+                mockPullRequestManagerService.getNewCommitsSinceLastExecution.mockResolvedValue(
+                    [{ sha: 'NEW_HEAD_SHA', parents: [{ sha: 'BASE_SHA' }] }],
+                );
+
+                await stage.execute(context);
+
+                expect(
+                    mockPullRequestManagerService.getRebaseInterdiff,
+                ).toHaveBeenCalledWith(
+                    context.organizationAndTeamData,
+                    context.repository,
+                    context.pullRequest,
+                    'OLD_ORPHAN_SHA',
+                    'BASE_AT_REVIEW',
                 );
             });
 
@@ -457,10 +625,92 @@ describe('ValidateNewCommitsStage', () => {
                         unchangedFiles: 1,
                         partialFiles: 1,
                         uncomparedFiles: 1,
+                        revertedFiles: 0,
                         hunksKept: 1,
                         hunksDropped: 3,
+                        previousDiffBase: 'base_branch',
                     },
                 });
+            });
+
+            it('reviews the file that lost a reviewed change, not the whole PR (#2319, #2872)', async () => {
+                orphan();
+                // rebaseInterdiff hands the file whose guard the push removed
+                // back whole; the other files keep their interdiff.
+                const whole = [{ filename: 'src/pay.ts', patch: '@@ whole' }];
+                mockPullRequestManagerService.getRebaseInterdiff.mockResolvedValue(
+                    interdiff(whole, ['src/pay.ts']),
+                );
+
+                const result = await stage.execute(context);
+
+                expect(result.statusInfo?.status).not.toBe(
+                    AutomationStatus.SKIPPED,
+                );
+                expect(result.pipelineMetadata?.forceFullRerun).toBe(false);
+                expect(result.rebaseInterdiffFiles).toEqual(whole);
+                expect(result.orphanedBaseCommit?.interdiff).toEqual({
+                    filesToReview: 1,
+                    unchangedFiles: 1,
+                    partialFiles: 1,
+                    uncomparedFiles: 1,
+                    revertedFiles: 1,
+                    hunksKept: 1,
+                    hunksDropped: 3,
+                    previousDiffBase: 'base_branch',
+                });
+            });
+
+            it('skips when the push only took reviewed changes out of the PR (#2872)', async () => {
+                orphan();
+                // A file whose every change left the PR has nothing in the PR
+                // to review, as on a normal push.
+                mockPullRequestManagerService.getRebaseInterdiff.mockResolvedValue(
+                    interdiff([], ['src/pay.ts']),
+                );
+
+                const result = await stage.execute(context);
+
+                expect(result.statusInfo?.status).toBe(
+                    AutomationStatus.SKIPPED,
+                );
+                expect(result.statusInfo?.message).toBe(
+                    StageMessageHelper.skippedWithReason(
+                        PipelineReasons.COMMITS.REBASE_ONLY_REMOVALS,
+                        'The rebase took the reviewed changes to src/pay.ts out of the PR',
+                    ),
+                );
+                expect(result.pipelineMetadata?.forceFullRerun).toBe(false);
+                expect(result.orphanedBaseCommit?.interdiff).toEqual({
+                    filesToReview: 0,
+                    unchangedFiles: 1,
+                    partialFiles: 0,
+                    uncomparedFiles: 0,
+                    revertedFiles: 1,
+                    hunksKept: 0,
+                    hunksDropped: 3,
+                    previousDiffBase: 'base_branch',
+                });
+            });
+
+            it('names the first files and counts the rest when many left the PR', async () => {
+                orphan();
+                const gone = Array.from(
+                    { length: 7 },
+                    (_, i) => `src/gone-${i + 1}.ts`,
+                );
+                mockPullRequestManagerService.getRebaseInterdiff.mockResolvedValue(
+                    interdiff([], gone),
+                );
+
+                const result = await stage.execute(context);
+
+                expect(result.statusInfo?.message).toBe(
+                    StageMessageHelper.skippedWithReason(
+                        PipelineReasons.COMMITS.REBASE_ONLY_REMOVALS,
+                        'The rebase took the reviewed changes to src/gone-1.ts, src/gone-2.ts, src/gone-3.ts, src/gone-4.ts, src/gone-5.ts and 2 more files out of the PR',
+                    ),
+                );
             });
 
             it('skips like a merge-only push when the rebase changed nothing', async () => {
@@ -508,7 +758,7 @@ describe('ValidateNewCommitsStage', () => {
                 expect(result.pipelineMetadata?.forceFullRerun).not.toBe(true);
             });
 
-            it('reviews the whole PR when it was retargeted since the last review', async () => {
+            it('reviews the whole PR when it was retargeted and the last review stored no base commit', async () => {
                 // The earlier diff would be read against the new base branch,
                 // and commits only the old base had would read as reviewed.
                 mockAutomationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
@@ -539,6 +789,56 @@ describe('ValidateNewCommitsStage', () => {
                 });
             });
 
+            it('compares a retargeted PR against the base commit the last review saw (#2872)', async () => {
+                // The stored commit reads the earlier diff as it was reviewed,
+                // whatever the base branch is called now.
+                mockAutomationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
+                    {
+                        uuid: 'exec-prev',
+                        dataExecution: {
+                            lastAnalyzedCommit: { sha: 'OLD_ORPHAN_SHA' },
+                            reviewedBaseBranch: 'lower',
+                            reviewedBaseSha: 'LOWER_AT_REVIEW',
+                        },
+                    },
+                );
+                mockPullRequestManagerService.getNewCommitsSinceLastExecution.mockResolvedValue(
+                    [{ sha: 'NEW_HEAD_SHA', parents: [{ sha: 'BASE_SHA' }] }],
+                );
+                mockPullRequestManagerService.getRebaseInterdiff.mockResolvedValue(
+                    interdiff([]),
+                );
+                context.pullRequest = {
+                    ...context.pullRequest,
+                    base: { ref: 'main' },
+                } as any;
+
+                const result = await stage.execute(context);
+
+                expect(
+                    mockPullRequestManagerService.getRebaseInterdiff,
+                ).toHaveBeenCalledWith(
+                    context.organizationAndTeamData,
+                    context.repository,
+                    context.pullRequest,
+                    'OLD_ORPHAN_SHA',
+                    'LOWER_AT_REVIEW',
+                );
+                expect(result.statusInfo?.status).toBe(
+                    AutomationStatus.SKIPPED,
+                );
+                expect(result.orphanedBaseCommit?.interdiff).toEqual({
+                    filesToReview: 0,
+                    unchangedFiles: 1,
+                    partialFiles: 0,
+                    uncomparedFiles: 0,
+                    revertedFiles: 0,
+                    hunksKept: 0,
+                    hunksDropped: 3,
+                    previousDiffBase: 'base_branch',
+                });
+            });
+
             it('compares as usual when the base branch is the one last reviewed', async () => {
                 mockAutomationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
                     {
@@ -562,16 +862,6 @@ describe('ValidateNewCommitsStage', () => {
                 expect(
                     mockPullRequestManagerService.getRebaseInterdiff,
                 ).toHaveBeenCalled();
-            });
-
-            it('records the fallback on orphanedBaseCommit when the earlier diff is unreadable', async () => {
-                orphan();
-
-                const result = await stage.execute(context);
-
-                expect(result.orphanedBaseCommit?.interdiff).toEqual({
-                    fallback: 'previous_diff_unavailable',
-                });
             });
 
             it.each([

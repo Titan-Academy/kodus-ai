@@ -23,6 +23,7 @@ import type { NormalizedModel } from '@libs/llm/byok-config';
 import {
     classifyLLMError,
     isAbortOrHardTimeout,
+    isConnectTimeout,
     isTerminalCategory,
     LlmErrorCategory,
     retriesWereExhausted,
@@ -69,11 +70,13 @@ export async function recordModelFailovers<T>(
  *    `retriesWereExhausted`).
  *  - CONTEXT_OVERFLOW — the prompt is too big; a same-class fallback won't fit it.
  *  - Abort / hard-timeout — the failure is latency or a cancel, not the model;
- *    re-running burns the whole timeout budget again.
+ *    re-running burns the whole timeout budget again. A CONNECT timeout is not
+ *    one: the endpoint never accepted the connection, nothing was waiting on
+ *    the model, and the fallback is another endpoint (#1844).
  *  - UNKNOWN — unclassified; stay conservative rather than spend a 2nd billed call.
  */
 export function shouldFailoverToNextModel(err: unknown): boolean {
-    if (isAbortOrHardTimeout(err)) {
+    if (isAbortOrHardTimeout(err) && !isConnectTimeout(err)) {
         return false;
     }
     const { category } = classifyLLMError(err);
@@ -105,6 +108,10 @@ export function shouldFailoverToNextModel(err: unknown): boolean {
         // would be a guess. Widening it is a separate decision from this one.
         case LlmErrorCategory.CONTEXT_OVERFLOW:
         case LlmErrorCategory.UNKNOWN:
+        // REQUEST_REJECTED: the 400 may be the request we built, which the
+        // fallback would refuse too.
+        case LlmErrorCategory.REQUEST_REJECTED:
+        case LlmErrorCategory.CONFIG_INVALID:
             return false;
         case LlmErrorCategory.TRANSIENT:
             return true;

@@ -2,9 +2,9 @@
  * The Anthropic inline prompt-cache marker.
  *
  * `{ anthropic: { cacheControl: ephemeral } }` is the `providerOptions` shape the
- * Anthropic API honors — and the SAME shape the Anthropic-on-Vertex adapter
- * honors for Claude models. Bedrock's Converse adapter does NOT read it; the
- * Bedrock module emits its own `cachePoint` marker instead.
+ * Anthropic API and the Anthropic-on-Vertex adapter honor for Claude models.
+ * Bedrock does NOT read it: its adapter takes `bedrock.cachePoint`, so the
+ * Bedrock module builds its own marker.
  */
 import { detectModelFamily } from './model-family';
 
