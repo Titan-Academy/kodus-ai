@@ -8,7 +8,7 @@ jest.mock('@libs/mcp-server/services/mcp-manager.service', () => ({
 
 /**
  * Every host renders a suggestion the same way: badges, a bold title, the
- * short body, then the fix inside a collapsed block. No code is visible
+ * short body, then the fix under its own heading. No code is visible
  * outside that block (Azure's 👍/👎 vote blocks are not code).
  */
 const translations = {
@@ -43,7 +43,10 @@ const hosts: Array<[string, any, string]> = [
 
 const visibleCode = (body: string) =>
     body
-        .replace(/<details>[\s\S]*?<\/details>/g, '')
+        .replace(
+            /\*\*(Prompt for LLM|Suggested fix)\*\*\n\n````[\s\S]*?\n````/g,
+            '',
+        )
         .replace(/```\n(👍|👎)\n```/g, '');
 
 describe.each(hosts)('%s inline suggestion body', (_name, Service, method) => {
@@ -55,26 +58,26 @@ describe.each(hosts)('%s inline suggestion body', (_name, Service, method) => {
             copyPrompt,
         ) as string;
 
-    it('puts the bold title before the body and the collapsed agent prompt after it', () => {
+    it('puts the bold title before the body and the agent prompt after it', () => {
         const body = render(true);
 
         const title = body.indexOf('**User can be null when the account was deleted**');
         expect(title).toBeGreaterThan(0);
         expect(body.indexOf('Reading name throws a 500. Guard it.')).toBeGreaterThan(title);
-        expect(body).toContain('<summary>Prompt for LLM</summary>');
+        expect(body).toContain('**Prompt for LLM**');
         expect(body).toContain('Suggested code:\n\nconst name = user?.name;');
         expect(body).toContain('<!-- kody-codereview -->');
     });
 
-    it('shows no code outside the collapsed block', () => {
+    it('shows no code outside the fix block', () => {
         expect(visibleCode(render(true))).not.toContain('```');
     });
 
-    it('falls back to a collapsed "Suggested fix" when the agent prompt is off', () => {
+    it('falls back to a "Suggested fix" when the agent prompt is off', () => {
         const body = render(false);
 
         expect(body).not.toContain('Prompt for LLM');
-        expect(body).toContain('<summary>Suggested fix</summary>');
+        expect(body).toContain('**Suggested fix**');
         expect(visibleCode(body)).not.toContain('```');
     });
 });
