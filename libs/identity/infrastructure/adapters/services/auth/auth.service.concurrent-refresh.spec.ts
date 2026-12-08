@@ -50,6 +50,7 @@ describe('AuthService.refreshToken, concurrent refresh of the same token', () =>
                 }),
             } as any,
             { findOne: async () => null } as any,
+            { enabled: false, allowsOrganization: async () => true } as any,
         );
 
     beforeEach(() => {
