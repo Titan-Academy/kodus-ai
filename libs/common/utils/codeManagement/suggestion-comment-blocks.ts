@@ -1,8 +1,7 @@
 /**
  * Pieces every host builder renders a suggestion comment from: a bold title,
- * then the short body, then the fix inside a collapsed block. The visible
- * comment carries no code; the collapsed block is the copy-paste handoff to a
- * coding agent.
+ * then the short body, then the fix under its own heading. The body carries no
+ * code; the fix block is the copy-paste handoff to a coding agent.
  */
 
 /** Four backticks, so a ``` inside the fix cannot close the block early. */
@@ -61,11 +60,11 @@ export function resolveAgentPrompt(suggestion: {
         .join('\n\n');
 }
 
-const collapsed = (summary: string, content: string, language: string) =>
-    `<details>\n<summary>${summary}</summary>\n\n${FENCE}${language}\n${content}\n${FENCE}\n\n</details>\n\n`;
+const fencedBlock = (heading: string, content: string, language: string) =>
+    `**${heading}**\n\n${FENCE}${language}\n${content}\n${FENCE}\n\n`;
 
 /**
- * The collapsed block under the body: the full agent prompt when the team keeps
+ * The block under the body: the full agent prompt when the team keeps
  * "Prompt for LLM" on, otherwise just the suggested code. Nothing when there is
  * neither.
  */
@@ -80,11 +79,11 @@ export function formatFixBlock(params: {
 }): string {
     if (params.copyPrompt) {
         const text = buildAgentPromptText(params);
-        if (text) return collapsed('Prompt for LLM', text, 'text');
+        if (text) return fencedBlock('Prompt for LLM', text, 'text');
     }
     const code = params.improvedCode?.trim();
     if (!params.copyPrompt && code) {
-        return collapsed(
+        return fencedBlock(
             'Suggested fix',
             code,
             params.language?.toLowerCase() || '',

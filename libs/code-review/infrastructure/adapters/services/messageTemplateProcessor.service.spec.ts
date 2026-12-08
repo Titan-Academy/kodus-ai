@@ -36,7 +36,7 @@ describe('MessageTemplateProcessor', () => {
             );
             expect(result.startsWith('Custom intro line.\n\n')).toBe(true);
             expect(result).toContain('src/foo.ts');
-            expect(result).toContain('<details>');
+            expect(result).not.toContain('<details>');
             expect(result).not.toContain('@changedFiles');
         });
 
@@ -249,8 +249,8 @@ describe('MessageTemplateProcessor', () => {
                 expect(body).toMatch(/\d+ more fixes are not included here/);
                 expect(body).toContain('src/f0.ts');
                 expect(body).not.toContain('src/f39.ts');
-                // The fence still closes: the block ends with the fence and </details>.
-                expect(body.trimEnd().endsWith('</details>')).toBe(true);
+                // The fence still closes: the block ends with the fence.
+                expect(body.trimEnd()).toMatch(/\n`{3,}$/);
             });
 
             it('uses a smaller budget on Bitbucket', () => {

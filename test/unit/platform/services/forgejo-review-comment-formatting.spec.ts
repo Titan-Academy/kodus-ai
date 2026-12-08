@@ -118,7 +118,7 @@ describe('ForgejoService review comment formatting', () => {
         });
 
         expect(body).toContain('Sanitize this input.');
-        expect(body).toContain('<summary>Prompt for LLM</summary>');
+        expect(body).toContain('**Prompt for LLM**');
         expect(body).toContain(
             'Explain why sanitization is required here.',
         );
@@ -173,7 +173,7 @@ describe('ForgejoService review comment formatting', () => {
         const request = repoCreatePullReviewMock.mock.calls[0][0];
 
         expect(request.body.comments[0].body).toContain(
-            '<summary>Prompt for LLM</summary>',
+            '**Prompt for LLM**',
         );
         expect(request.body.comments[0].body).toContain(
             'Explain why sanitization is required here.',

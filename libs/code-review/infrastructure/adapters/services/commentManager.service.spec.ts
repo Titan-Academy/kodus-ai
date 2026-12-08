@@ -796,8 +796,8 @@ describe('CommentManagerService — pure helpers', () => {
             expect(out).toBe(out.trim());
         });
 
-        it('strips the kody-codereview marker+zero-width-space on Bitbucket', () => {
-            const md = '<!-- kody-codereview -->\n&#8203;real content';
+        it('strips the kody-codereview marker on Bitbucket', () => {
+            const md = 'real content\n\n<!-- kody-codereview -->';
             const out = svc().sanitizeBitbucketMarkdown(
                 md,
                 PlatformType.BITBUCKET,

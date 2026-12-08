@@ -23,7 +23,6 @@ import {
     Reaction,
 } from '@libs/code-review/domain/codeReviewFeedback/enums/codeReviewCommentReaction.enum';
 import { fitPRDescription } from '@libs/code-review/utils/fit-pr-description';
-import { getCodeReviewBadge } from '@libs/common/utils/codeManagement/codeReviewBadge';
 import { getSuggestionShield } from '@libs/common/utils/codeManagement/labels';
 import { getSeverityLevelShield } from '@libs/common/utils/codeManagement/severityLevel';
 import {
@@ -4388,7 +4387,7 @@ export class GithubService
     }
 
     formatSub(text: string) {
-        return `<sub>${text}</sub>\n\n`;
+        return `_${text}_\n\n`;
     }
 
     formatBodyForGitHub(
@@ -4417,12 +4416,13 @@ export class GithubService
 
         const badges =
             [
-                getCodeReviewBadge(),
                 lineComment?.suggestion
                     ? getSuggestionShield(lineComment.suggestion)
                     : '',
                 severityShield,
-            ].join(' ') + '\n\n';
+            ]
+                .filter(Boolean)
+                .join(' · ') + '\n\n';
 
         const copyPrompt = formatFixBlock({
             copyPrompt: suggestionCopyPrompt,
@@ -4437,13 +4437,7 @@ export class GithubService
         });
 
         const experimentalWarning = isCommittableSuggestion
-            ? `
-<details>
-<summary>Warning</summary>
-
-This is an experimental feature that generates committable changes. Review the diff before applying. Results may be incorrect.
-</details>
-`
+            ? `**Warning:** This is an experimental feature that generates committable changes. Review the diff before applying. Results may be incorrect.\n`
             : '';
 
         return [
@@ -4454,8 +4448,7 @@ This is an experimental feature that generates committable changes. Review the d
             experimentalWarning,
             copyPrompt,
             this.formatSub(translations.talkToKody),
-            this.formatSub(translations.feedback) +
-                '<!-- kody-codereview -->&#8203;\n&#8203;',
+            this.formatSub(translations.feedback) + '<!-- kody-codereview -->',
         ]
             .join('\n')
             .trim();
@@ -8325,13 +8318,9 @@ This is an experimental feature that generates committable changes. Review the d
                 ? getSeverityLevelShield(suggestion.severity)
                 : '';
 
-            const badges = [
-                getCodeReviewBadge(),
-                getSuggestionShield(suggestion),
-                severityShield,
-            ]
+            const badges = [getSuggestionShield(suggestion), severityShield]
                 .filter(Boolean)
-                .join(' ');
+                .join(' · ');
 
             commentBody += `${badges}\n\n`;
         }
@@ -8363,7 +8352,7 @@ This is an experimental feature that generates committable changes. Review the d
             commentBody += this.formatSub(translations.talkToKody) + '\n';
             commentBody +=
                 this.formatSub(translations.feedback) +
-                '<!-- kody-codereview -->&#8203;\n&#8203;';
+                '<!-- kody-codereview -->';
         }
 
         return Promise.resolve(commentBody.trim());

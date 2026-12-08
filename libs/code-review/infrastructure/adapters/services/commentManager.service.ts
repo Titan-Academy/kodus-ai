@@ -1021,11 +1021,8 @@ You must always respond in ${languageResultPrompt}.${findingsBlock}`;
                     platformType,
                 );
             } else {
-                commentBody = await this.generatePullRequestSummaryMarkdown(
-                    changedFiles,
-                    language,
-                    platformType,
-                );
+                commentBody =
+                    await this.generatePullRequestSummaryMarkdown(language);
 
                 commentBody = this.sanitizeBitbucketMarkdown(
                     commentBody,
@@ -1038,7 +1035,6 @@ You must always respond in ${languageResultPrompt}.${findingsBlock}`;
                     '# Code Review Started',
                     '',
                     '<!-- kody-codereview -->',
-                    '&#8203;',
                 ].join('\n');
             }
 
@@ -2216,7 +2212,7 @@ You must always respond in ${languageResultPrompt}.${findingsBlock}`;
             // Add unique tag with timestamp to identify this comment as completed
             const uniqueId = `completed-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-            return `${resultText}${linkedReposLine}\n\n${await this.generateConfigReviewMarkdown(organizationAndTeamData, prNumber, codeReviewConfig)}\n\n<!-- kody-codereview-${uniqueId} -->\n<!-- kody-codereview -->\n&#8203;`;
+            return `${resultText}${linkedReposLine}\n\n<!-- kody-codereview-${uniqueId} -->\n<!-- kody-codereview -->`;
         } catch (error) {
             this.logger.error({
                 message:
@@ -2229,17 +2225,12 @@ You must always respond in ${languageResultPrompt}.${findingsBlock}`;
             const fallbackText = '## Code Review Completed! 🔥';
             const uniqueId = `completed-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-            return `${fallbackText}\n\n<!-- kody-codereview-${uniqueId} -->\n<!-- kody-codereview -->\n&#8203;`;
+            return `${fallbackText}\n\n<!-- kody-codereview-${uniqueId} -->\n<!-- kody-codereview -->`;
         }
     }
 
-    /**
-     * Generates the Pull Request summary markdown based on the changed files.
-     */
     private async generatePullRequestSummaryMarkdown(
-        changedFiles: FileChange[],
         language: string,
-        platformType: PlatformType,
     ): Promise<string> {
         try {
             const translation = getTranslationsForLanguageByCategory(
@@ -2253,23 +2244,6 @@ You must always respond in ${languageResultPrompt}.${findingsBlock}`;
                 );
             }
 
-            // Use the processor to generate dynamic parts
-            const context: PlaceholderContext = {
-                changedFiles,
-                language,
-                platformType,
-            };
-
-            const filesTableContent =
-                await this.messageProcessor.processTemplate(
-                    '@changedFiles',
-                    context,
-                );
-            const summaryContent = await this.messageProcessor.processTemplate(
-                '@changeSummary',
-                context,
-            );
-
             return `
 # ${translation.title}
 
@@ -2277,91 +2251,16 @@ You must always respond in ${languageResultPrompt}.${findingsBlock}`;
 
 ${translation.description}
 
-${filesTableContent}
-
-${summaryContent}
-
-<!-- kody-codereview -->\n&#8203;`.trim();
+<!-- kody-codereview -->`.trim();
         } catch (error) {
             this.logger.error({
                 message: 'Error generating pull request summary markdown',
                 context: CommentManagerService.name,
                 error: error.message,
-                metadata: { changedFiles, language },
+                metadata: { language },
             });
 
             return '';
-        }
-    }
-
-    private async generateConfigReviewMarkdown(
-        organizationAndTeamData: OrganizationAndTeamData,
-        prNumber: number,
-        codeReviewConfig: CodeReviewConfig,
-    ): Promise<string> {
-        try {
-            const language =
-                codeReviewConfig?.languageResultPrompt ?? LanguageValue.ENGLISH;
-            const translation = getTranslationsForLanguageByCategory(
-                language as LanguageValue,
-                TranslationsCategory.ConfigReviewMarkdown,
-            );
-
-            if (!translation) {
-                throw new Error(
-                    `Translation not found for the given language: ${language}`,
-                );
-            }
-
-            // Generate review options
-            const context: PlaceholderContext = {
-                codeReviewConfig,
-                language,
-                organizationAndTeamData,
-                prNumber,
-            };
-
-            const reviewOptions = await this.messageProcessor.processTemplate(
-                '@reviewOptions',
-                context,
-            );
-
-            return `
-<details>
-<summary>${translation.title}</summary>
-
-<details>
-<summary>${translation.interactingTitle}</summary>
-
-- **${translation.requestReview}:** ${translation.requestReviewDesc}
-
-- **${translation.validateBusinessLogic}:** ${translation.validateBusinessLogicDesc}
-
-- **${translation.provideFeedback}:** ${translation.provideFeedbackDesc}
-
-</details>
-
-<details>
-<summary>${translation.configurationTitle}</summary>
-
-${reviewOptions}
-
-**[${translation.configurationLink}](https://app.kodus.io/settings/code-review/global/general)**
-
-</details>
-</details>
-    `.trim();
-        } catch (error) {
-            this.logger.error({
-                message: 'Error generating config review markdown',
-                context: CommentManagerService.name,
-                error: error.message,
-                metadata: {
-                    organizationAndTeamData,
-                    prNumber,
-                },
-            });
-            return ''; // Returns an empty string to ensure something is sent
         }
     }
 
@@ -2656,7 +2555,7 @@ ${reviewOptions}
         return platformType === PlatformType.BITBUCKET
             ? markdown
                   .replace(
-                      /(<\/?details>)|(<\/?summary>)|(<!-- kody-codereview -->(\n|\\n)?&#8203;)/g,
+                      /(<\/?details>)|(<\/?summary>)|(<!-- kody-codereview -->)/g,
                       '',
                   )
                   .trim()
@@ -2838,8 +2737,8 @@ ${reviewOptions}
                             // org/team integration when it is omitted, and that
                             // lookup returns a single row — a Bitbucket PR
                             // formatted by the GitHub adapter loses the
-                            // visible chip and gets GitHub's `<details>`
-                            // markup, which Bitbucket renders as text
+                            // visible chip and gets GitHub's HTML-comment
+                            // marker, which Bitbucket renders as text
                             // (#2055 review).
                             resolvedPlatformType,
                         );
@@ -2858,7 +2757,7 @@ ${reviewOptions}
                         resolvedPlatformType !== PlatformType.BITBUCKET &&
                         !commentBody.includes('<!-- kody-codereview -->')
                     ) {
-                        commentBody = `${commentBody}\n\n<!-- kody-codereview -->\n&#8203;`;
+                        commentBody = `${commentBody}\n\n<!-- kody-codereview -->`;
                     }
 
                     // Create general comment

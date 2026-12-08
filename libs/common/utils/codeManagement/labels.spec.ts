@@ -10,44 +10,29 @@ describe('labels', () => {
         }
     });
 
-    it('renders a shield for custom agent findings', () => {
+    it('renders a tag for custom agent findings', () => {
         expect(labels.find((l) => l.type === 'custom_agent')).toMatchObject({
             name: 'Custom Agent',
         });
-        expect(getLabelShield(LabelType.CUSTOM_AGENT)).toBe(
-            '![Custom Agent](https://img.shields.io/badge/Custom_Agent-304FFE)',
-        );
+        expect(getLabelShield(LabelType.CUSTOM_AGENT)).toBe('**Custom Agent**');
     });
 
     describe('getSuggestionShield', () => {
-        it("shows a custom agent's own name and color", () => {
+        it("shows a custom agent's own name", () => {
             expect(
                 getSuggestionShield({
                     label: LabelType.CUSTOM_AGENT,
                     customAgent: { name: 'Ledger-Rules v2', color: '#7B1FA2' },
                 }),
-            ).toBe(
-                '![Ledger-Rules v2](https://img.shields.io/badge/Ledger--Rules_v2-7B1FA2)',
-            );
+            ).toBe('**Ledger-Rules v2**');
         });
 
-        it('falls back to blue for a color it cannot put in a URL', () => {
-            expect(
-                getSuggestionShield({
-                    label: LabelType.CUSTOM_AGENT,
-                    customAgent: { name: 'Docs', color: 'red)](http://x' },
-                }),
-            ).toBe('![Docs](https://img.shields.io/badge/Docs-304FFE)');
-        });
-
-        it('escapes a name that would break the badge', () => {
+        it('strips characters that would break the bold name or turn it into a link', () => {
             const shield = getSuggestionShield({
                 label: LabelType.CUSTOM_AGENT,
-                customAgent: { name: 'A [b](c) / d_e' },
+                customAgent: { name: '**A [b](c) / d_e' },
             });
-            expect(shield).toBe(
-                '![A b(c) / d_e](https://img.shields.io/badge/A_%5Bb%5D(c)_%2F_d__e-304FFE)',
-            );
+            expect(shield).toBe('**A b(c) / d_e**');
         });
 
         it("keeps the label's tag for every other finding", () => {

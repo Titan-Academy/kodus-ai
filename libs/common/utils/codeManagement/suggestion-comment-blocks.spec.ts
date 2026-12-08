@@ -52,11 +52,12 @@ describe('formatFixBlock', () => {
         language: 'typescript',
     };
 
-    it('puts the agent prompt, fix included, in a collapsed block fenced with four backticks', () => {
+    it('puts the agent prompt, fix included, under a bold heading fenced with four backticks', () => {
         const block = formatFixBlock({ ...base, copyPrompt: true });
 
-        expect(block).toContain('<details>\n<summary>Prompt for LLM</summary>\n\n````text\n');
-        expect(block).toContain('Suggested code:\n\nconst name = user?.name;\n````\n\n</details>');
+        expect(block).toContain('**Prompt for LLM**\n\n````text\n');
+        expect(block).toContain('Suggested code:\n\nconst name = user?.name;\n````\n\n');
+        expect(block).not.toMatch(/<details>|<summary>/);
         expect(block).not.toMatch(/````text\n\n/);
     });
 
@@ -67,14 +68,14 @@ describe('formatFixBlock', () => {
             copyPrompt: true,
         });
 
-        expect(block.trimEnd().endsWith('````\n\n</details>')).toBe(true);
+        expect(block.trimEnd().endsWith('const y = 1;\n````')).toBe(true);
     });
 
-    it('falls back to a collapsed "Suggested fix" with only the code when the prompt is off', () => {
+    it('falls back to a "Suggested fix" with only the code when the prompt is off', () => {
         const block = formatFixBlock({ ...base, copyPrompt: false });
 
         expect(block).toBe(
-            '<details>\n<summary>Suggested fix</summary>\n\n````typescript\nconst name = user?.name;\n````\n\n</details>\n\n',
+            '**Suggested fix**\n\n````typescript\nconst name = user?.name;\n````\n\n',
         );
     });
 

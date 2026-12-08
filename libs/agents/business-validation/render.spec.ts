@@ -73,7 +73,7 @@ describe('renderComment', () => {
             'To fix: 1 missing requirement · also open: 1 to check manually · 1 change not in the task',
         );
         expect(body).toContain(
-            '✅ **MET** | Persists per user <sub>AC #1</sub> | `settings/density.ts:14`',
+            '✅ **MET** | Persists per user _(AC #1)_ | `settings/density.ts:14`',
         );
         expect(body).toContain('**Do:** Change it to "comfortable".');
         expect(body).toContain(

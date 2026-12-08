@@ -74,7 +74,7 @@ const KODY_COMMANDS = {
 
 const ACKNOWLEDGMENT_MESSAGES = {
     DEFAULT: KODY_ACKNOWLEDGMENT_MESSAGE,
-    MARKDOWN_SUFFIX: '<!-- kody-codereview -->\n&#8203;',
+    MARKDOWN_SUFFIX: '<!-- kody-codereview -->',
     BUSINESS_LOGIC_INVALID_CONTEXT:
         'The "@kody -v business-logic" command can only be used in the general PR conversation, not in code suggestions or inline comments. Please use it in the main PR discussion thread.',
 } as const;

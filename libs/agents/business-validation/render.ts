@@ -73,7 +73,7 @@ export function renderComment(
         sections.join('\n\n---\n\n'),
         '',
         ...historyLine(context.history),
-        `<sub>Disagree with a line? Reply here and mention @kody. Fixed it? Comment \`${RERUN_COMMAND}\` and this comment is updated.</sub>`,
+        `_Disagree with a line? Reply here and mention @kody. Fixed it? Comment \`${RERUN_COMMAND}\` and this comment is updated._`,
     ].join('\n');
 }
 
@@ -88,7 +88,7 @@ function historyLine(history: CheckedCommit[] | undefined): string[] {
                 c.passed === false ? ' ✗' : c.passed ? ' ✓' : ''
             }`,
     );
-    return [`<sub>Earlier checks: ${steps.join(' → ')}</sub>`, ''];
+    return [`_Earlier checks: ${steps.join(' → ')}_`, ''];
 }
 
 function renderTaskSection(check: TaskCheck, context: RenderContext): string {
@@ -110,7 +110,7 @@ function renderTaskSection(check: TaskCheck, context: RenderContext): string {
                     : `at ${on}`,
         );
     }
-    lines.push(`<sub>${meta.join(' · ')}</sub>`, '');
+    lines.push(`_${meta.join(' · ')}_`, '');
 
     // A met task needs no table of green rows: only what to look at by hand
     // is listed. Plain markdown, so it reads the same on every platform.
@@ -241,7 +241,7 @@ function requirementRow(requirement: RequirementVerdict): string {
         }
     }
     const name = requirement.source
-        ? `${requirement.requirement} <sub>${requirement.source}</sub>`
+        ? `${requirement.requirement} _(${requirement.source})_`
         : requirement.requirement;
     return `| ${label} | ${cell(name)} | ${cell(detail.join(' · '))} |`;
 }

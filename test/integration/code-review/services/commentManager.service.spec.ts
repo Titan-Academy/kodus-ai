@@ -950,7 +950,7 @@ describe('CommentManagerService - agent prompt wiring', () => {
         expect(result).toContain('Done!');
         expect(result).not.toContain('@agentPrompt');
         expect(result).toContain('Fix the leak');
-        expect(result).toContain('Open Agent Prompt');
+        expect(result).toContain('**🛠️ Agent Prompt**');
     });
 
     it('renders the placeholder empty when lineComments is omitted', async () => {
@@ -967,6 +967,6 @@ describe('CommentManagerService - agent prompt wiring', () => {
 
         expect(result).toContain('Done!');
         expect(result).not.toContain('@agentPrompt');
-        expect(result).not.toContain('Open Agent Prompt');
+        expect(result).not.toContain('**🛠️ Agent Prompt**');
     });
 });

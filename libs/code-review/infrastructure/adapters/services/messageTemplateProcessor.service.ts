@@ -175,13 +175,11 @@ export class MessageTemplateProcessor {
             .join('\n');
 
         return `
-<details>
-<summary>${translation.changedFiles}</summary>
+**${translation.changedFiles}**
 
 | ${translation.filesTable.join(' | ')} |
 |------|--------|-------------|-------------|------------|
-${filesTable}
-</details>`.trim();
+${filesTable}`.trim();
     };
 
     /**
@@ -211,14 +209,12 @@ ${filesTable}
         );
 
         return `
-<details>
-<summary>${translation.summary}</summary>
+**${translation.summary}**
 
 - **${translation.totalFiles}**: ${totalFilesModified}
 - **${translation.totalAdditions}**: ${totalAdditions}
 - **${translation.totalDeletions}**: ${totalDeletions}
-- **${translation.totalChanges}**: ${totalChanges}
-</details>`.trim();
+- **${translation.totalChanges}**: ${totalChanges}`.trim();
     };
 
     /**
@@ -260,16 +256,13 @@ ${filesTable}
             .join('\n');
 
         return `
-<details>
-<summary>${translation.reviewOptionsTitle}</summary>
+**${translation.reviewOptionsTitle}**
 
 ${translation.reviewOptionsDesc}
 
 | ${translation.tableOptions}                        | ${translation.tableEnabled} |
 |-------------------------------|---------|
-${reviewOptionsMarkdown}
-
-</details>`.trim();
+${reviewOptionsMarkdown}`.trim();
     };
 
     /**
@@ -476,14 +469,11 @@ ${reviewOptionsMarkdown}
         return [
             `**Kody Code Review** — ${total} suggested fix${total > 1 ? 'es' : ''}.`,
             `Paste the prompt below to your agent and all review fixed at once!\n`,
-            `<details>`,
-            `<summary>🛠️ Open Agent Prompt</summary>`,
+            `**🛠️ Agent Prompt**`,
             ``,
             fence,
             agentBlock,
             fence,
-            ``,
-            `</details>`,
         ].join('\n');
     }
 

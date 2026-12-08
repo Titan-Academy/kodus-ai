@@ -7,9 +7,9 @@ jest.mock('@libs/mcp-server/services/mcp-manager.service', () => ({
 }));
 
 /**
- * A suggestion comment reads: badges, a bold title, the short body, then the
- * fix inside a collapsed block. Code is visible only as a native committable
- * suggestion.
+ * A suggestion comment reads: the label and severity, a bold title, the short
+ * body, then the fix under its own heading. Plain markdown only: comments are
+ * mirrored into Slack, which shows HTML tags as text.
  */
 const service = () =>
     new GithubService(
@@ -54,13 +54,13 @@ const inline = (lc: any, copyPrompt = true, committable = false) =>
     );
 
 describe('GithubService.formatBodyForGitHub', () => {
-    it('renders badges, the bold title, the body, then the collapsed agent prompt', () => {
+    it('renders the label and severity, the bold title, the body, then the agent prompt', () => {
         const body = inline(lineComment());
 
         const title = body.indexOf('**User can be null when the account was deleted**');
         const text = body.indexOf('Reading name throws a 500. Guard it.');
-        const prompt = body.indexOf('<summary>Prompt for LLM</summary>');
-        expect(body.indexOf('![kody code-review]')).toBe(0);
+        const prompt = body.indexOf('**Prompt for LLM**');
+        expect(body.startsWith('**Bug** · High severity\n\n')).toBe(true);
         expect(title).toBeGreaterThan(0);
         expect(text).toBeGreaterThan(title);
         expect(prompt).toBeGreaterThan(text);
@@ -70,19 +70,40 @@ describe('GithubService.formatBodyForGitHub', () => {
         expect(body).toContain('<!-- kody-codereview -->');
     });
 
-    it('shows no code outside the collapsed block', () => {
+    it('uses no HTML besides the hidden marker', () => {
+        for (const body of [
+            inline(lineComment()),
+            inline(lineComment(), false),
+            inline(
+                lineComment({
+                    suggestion: {
+                        ...lineComment().suggestion,
+                        validatedData: { code: 'const name = user?.name;' },
+                    },
+                }),
+                true,
+                true,
+            ),
+        ]) {
+            expect(body.replace('<!-- kody-codereview -->', '')).not.toMatch(
+                /<\/?[a-z][^>]*>|<!--|&#\d+;/i,
+            );
+        }
+    });
+
+    it('shows no code outside the fix block', () => {
         const body = inline(lineComment());
-        const outside = body.replace(/<details>[\s\S]*?<\/details>/g, '');
+        const outside = body.replace(/\*\*Prompt for LLM\*\*\n\n````[\s\S]*?\n````/g, '');
 
         expect(outside).not.toContain('```');
     });
 
-    it('keeps the fix in a collapsed "Suggested fix" when the agent prompt is off', () => {
+    it('shows the fix as "Suggested fix" when the agent prompt is off', () => {
         const body = inline(lineComment(), false);
 
         expect(body).not.toContain('Prompt for LLM');
         expect(body).toContain(
-            '<summary>Suggested fix</summary>\n\n````typescript\nconst name = user?.name;\n````',
+            '**Suggested fix**\n\n````typescript\nconst name = user?.name;\n````',
         );
     });
 
@@ -123,7 +144,8 @@ describe('GithubService.formatReviewCommentBody (PR-level)', () => {
         });
 
         expect(body).toContain('**PR description has no ticket reference**\n\nAdd the ticket ID.');
-        expect(body).toContain('<summary>Prompt for LLM</summary>');
+        expect(body.startsWith('**Kody Rules** · High severity\n\n')).toBe(true);
+        expect(body).toContain('**Prompt for LLM**');
         expect(body).toContain(
             'PR description has no ticket reference\n\nThe rule requires a ticket ID like ABC-123 in the description.',
         );

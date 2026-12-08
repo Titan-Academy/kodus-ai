@@ -164,7 +164,7 @@ export function renderTraceComment(
         'Captured by Kodus Trace from the agent sessions behind this pull request.',
         '',
         ...sections,
-        '<sub>Run `kodus trace <path>` to read these from your terminal. `kodus trace forget <id>` removes one that is wrong.</sub>',
+        '_Run `kodus trace <path>` to read these from your terminal. `kodus trace forget <id>` removes one that is wrong._',
     ].join('\n');
 }
 
